@@ -3,8 +3,7 @@
   Temporary ra ni. Member 5's two-Vim test replaces it in phase 2.
 
   Build from the repo root:
-  cc -std=c11 -Wall -Wextra -Wpedantic -fPIC -shared -Isrc tests/try_editor.c
-  src/editor.c -o /tmp/try_editor.so $(pkg-config --cflags --libs lua5.5)
+  cc -std=c11 -Wall -Wextra -Wpedantic -fPIC -shared -Isrc tests/try_editor.c src/editor.c src/protocol.c -o /tmp/try_editor.so $(pkg-config --cflags --libs lua5.5)
 
   This cc line is for Vim with Lua 5.5. Check yours with :lua print(_VERSION).
   If it says Lua 5.1, your Vim uses LuaJIT, so write luajit instead of lua5.5.
@@ -12,10 +11,14 @@
   In Vim:
   :lua assert(package.loadlib('/tmp/try_editor.so', 'luaopen_try_editor'))()
   :TryEditorLoaded   prints 1 if this buffer is loaded, 0 if not
+  :TryEditorRead /tmp/current.txt   saves the text returned by editor_read_buffer()
  */
 #include "editor.h"
 
 #include <lauxlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 // Lua calls this as TryEditor.loaded(buffer).
 static int try_loaded(lua_State *L) {
@@ -23,6 +26,32 @@ static int try_loaded(lua_State *L) {
   int loaded = editor_buffer_is_loaded(L, buffer);
   lua_pushinteger(L, loaded);
   return 1; // we give back one value
+}
+
+// Lua calls this as TryEditor.read(buffer, path).
+static int try_read(lua_State *L) {
+  int buffer = (int)luaL_checkinteger(L, 1);
+  const char *path = luaL_checkstring(L, 2);
+  char error[ERROR_SIZE] = {0};
+  char *text = editor_read_buffer(L, buffer, error);
+  if (text == NULL) {
+    return luaL_error(L, "%s", error);
+  }
+
+  // Binary mode writes the returned bytes without changing line endings.
+  FILE *file = fopen(path, "wb");
+  if (file == NULL) {
+    free(text);
+    return luaL_error(L, "Could not open output file: %s", path);
+  }
+  size_t length = strlen(text);
+  size_t written = fwrite(text, 1, length, file);
+  int close_result = fclose(file);
+  free(text);
+  if (written != length || close_result != 0) {
+    return luaL_error(L, "Could not write output file: %s", path);
+  }
+  return 0;
 }
 
 /*
@@ -42,6 +71,8 @@ int luaopen_try_editor(lua_State *L) {
   lua_newtable(L);
   lua_pushcfunction(L, try_loaded);
   lua_setfield(L, -2, "loaded"); // TryEditor.loaded = try_loaded
+  lua_pushcfunction(L, try_read);
+  lua_setfield(L, -2, "read");   // TryEditor.read = try_read
 
   // The command below finds the table by name, so make it a global too.
   lua_pushvalue(L, -1);
@@ -50,5 +81,8 @@ int luaopen_try_editor(lua_State *L) {
   // luaeval() puts its second argument in _A. Here that is the buffer number.
   run_command(L, "command! TryEditorLoaded echo "
                  "luaeval('TryEditor.loaded(_A)', bufnr('%'))");
+  // vim.call("bufnr", "%") is the current buffer's number.
+  run_command(L, "command! -nargs=1 -complete=file TryEditorRead call "
+                 "luaeval('TryEditor.read(vim.call(\"bufnr\", \"%\"), _A)', <q-args>)");
   return 1; // give the table back to Lua
 }

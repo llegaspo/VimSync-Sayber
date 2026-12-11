@@ -3,6 +3,8 @@
 
 #include <lauxlib.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 
 // i = int, s = string. One letter per argument.
 // Example: call_vim(L, "getbufvar", "is", buffer, "changedtick").
@@ -47,7 +49,73 @@ static long pop_number(lua_State *L) {
   return value;
 }
 
+// getbufline() gives a Vim List, not a Lua table, so ask Vim for its length.
+static long list_length(lua_State *L, int list) {
+  lua_getglobal(L, "vim");     // stack: list, vim
+  lua_getfield(L, -1, "call"); // stack: list, vim, vim.call
+  lua_remove(L, -2);           // stack: list, vim.call
+  lua_pushliteral(L, "len");   // stack: list, vim.call, "len"
+  lua_pushvalue(L, list);      // stack: list, vim.call, "len", list
+  lua_call(L, 2, 1);           // stack: list, length
+  return pop_number(L);
+}
+
 int editor_buffer_is_loaded(lua_State *L, int buffer) {
   call_vim(L, "bufloaded", "i", buffer);
   return (int)pop_number(L);
+}
+
+// First version: add "\n" after every line, apil ang last line.
+char *editor_read_buffer(lua_State *L, int buffer, char *error) {
+  if (!editor_buffer_is_loaded(L, buffer)) {
+    strcpy(error, "Buffer is not loaded");
+    return NULL;
+  }
+
+  call_vim(L, "getbufline", "iis", buffer, 1, "$"); // stack: list
+  int list = lua_gettop(L); // where the list is on the stack
+  long line_count = list_length(L, list);
+
+  // The text is never bigger than MAX_TEXT_SIZE, so make room once (+1 for '\0').
+  char *text = malloc(MAX_TEXT_SIZE + 1);
+  if (text == NULL) {
+    lua_pop(L, 1);
+    strcpy(error, "Out of memory");
+    return NULL;
+  }
+
+  size_t used = 0;
+  for (long i = 1; i <= line_count; i++) {
+    lua_pushinteger(L, i);
+    lua_gettable(L, list); // stack: list, line
+    size_t length = 0;
+    const char *line = lua_tolstring(L, -1, &length);
+
+    /*
+      Vim shows a NUL byte inside a line as '\n', so that means binary data.
+      A '\r' inside a line would break our line endings.
+     */
+    if (line == NULL || memchr(line, '\n', length) != NULL ||
+        memchr(line, '\r', length) != NULL || !is_valid_text(line, length)) {
+      lua_pop(L, 2);
+      free(text);
+      strcpy(error, "Buffer contains unsupported binary or text characters");
+      return NULL;
+    }
+    if (used + length + 1 > MAX_TEXT_SIZE) {
+      lua_pop(L, 2);
+      free(text);
+      strcpy(error, "Buffer exceeds 256 KiB");
+      return NULL;
+    }
+
+    memcpy(text + used, line, length);
+    used += length;
+    text[used] = '\n';
+    used++;
+    lua_pop(L, 1); // keep the list for the next line
+  }
+  lua_pop(L, 1);
+  text[used] = '\0';
+  return text;
 }
