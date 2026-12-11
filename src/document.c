@@ -183,7 +183,7 @@ static int write_text(int fd, const char *text)
     return 0;
 }
 
-static int write_new_file(int dir_fd, const char *prefix, const char *text,
+static int write_new_file(int dir_fd, const char *prefix, const char *text, mode_t mode,
                            char *name, size_t name_size)
 {
     static unsigned counter = 0;
@@ -202,7 +202,7 @@ static int write_new_file(int dir_fd, const char *prefix, const char *text,
     }
 
     int saved_error = 0;
-    if (write_text(fd, text) < 0 || fsync(fd) < 0) {
+    if (write_text(fd, text) < 0 || fchmod(fd, mode) < 0 || fsync(fd) < 0) {
         saved_error = errno;
     }
     if (close(fd) < 0 && saved_error == 0) {
@@ -216,10 +216,10 @@ static int write_new_file(int dir_fd, const char *prefix, const char *text,
     return 0;
 }
 
-static int replace_file(int dir_fd, const char *name, const char *text)
+static int replace_file(int dir_fd, const char *name, const char *text, mode_t mode)
 {
     char temporary[96];
-    if (write_new_file(dir_fd, ".vimsync-tmp-", text, temporary, sizeof(temporary)) < 0) {
+    if (write_new_file(dir_fd, ".vimsync-tmp-", text, mode, temporary, sizeof(temporary)) < 0) {
         return -1;
     }
     if (renameat(dir_fd, temporary, dir_fd, name) < 0) {
@@ -267,7 +267,7 @@ int document_apply_edit(struct document *doc, const char *new_text,
     if (copy == NULL) {
         return system_error(error, "Copy new text");
     }
-    if (replace_file(doc->dir_fd, doc->name, new_text) < 0) {
+    if (replace_file(doc->dir_fd, doc->name, new_text, info.st_mode & 0777) < 0) {
         system_error(error, "Save file");
         free(copy);
         return -1;
