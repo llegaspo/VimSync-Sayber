@@ -231,10 +231,47 @@ static int replace_file(int dir_fd, const char *name, const char *text, mode_t m
     return fsync(dir_fd);
 }
 
+static int open_history_folder(int dir_fd, const char *name)
+{
+    if (mkdirat(dir_fd, name, 0700) == 0) {
+        if (fsync(dir_fd) < 0) {
+            return -1;
+        }
+    } else if (errno != EEXIST) {
+        return -1;
+    }
+    return openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+static int save_history(struct document *doc, uint32_t base_revision, char *error)
+{
+    int history_fd = open_history_folder(doc->dir_fd, ".vimsync-history");
+    if (history_fd < 0) {
+        return system_error(error, "Open history folder");
+    }
+    int backup_fd = open_history_folder(history_fd, doc->name);
+    if (backup_fd < 0) {
+        system_error(error, "Open document history");
+        close(history_fd);
+        return -1;
+    }
+    close(history_fd);
+    int result = replace_file(backup_fd, "previous", doc->text, 0600);
+    if (result == 0 && base_revision != doc->revision) {
+        result = replace_file(backup_fd, "conflict", doc->text, 0600);
+    }
+    if (result < 0) {
+        system_error(error, "Save history");
+        close(backup_fd);
+        return -1;
+    }
+    close(backup_fd);
+    return 0;
+}
+
 int document_apply_edit(struct document *doc, const char *new_text,
                         uint32_t base_revision, char *error)
 {
-    (void)base_revision;
     error[0] = '\0';
     if (strlen(new_text) > DOCUMENT_MAX_TEXT_SIZE) {
         snprintf(error, DOCUMENT_ERROR_SIZE, "Text exceeds 256 KiB");
@@ -266,6 +303,10 @@ int document_apply_edit(struct document *doc, const char *new_text,
     char *copy = strdup(new_text);
     if (copy == NULL) {
         return system_error(error, "Copy new text");
+    }
+    if (save_history(doc, base_revision, error) < 0) {
+        free(copy);
+        return -1;
     }
     if (replace_file(doc->dir_fd, doc->name, new_text, info.st_mode & 0777) < 0) {
         system_error(error, "Save file");
