@@ -29,10 +29,10 @@ static char *read_file(int dir_fd, const char *name, char *error)
         close(fd);
         return NULL;
     }
-    if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+    if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size < 0 ||
         info.st_size > DOCUMENT_MAX_TEXT_SIZE) {
         snprintf(error, DOCUMENT_ERROR_SIZE,
-                 "Choose a regular file of at most 256 KiB");
+                 "Choose a singly linked regular file of at most 256 KiB");
         close(fd);
         return NULL;
     }
@@ -78,6 +78,23 @@ static char *read_file(int dir_fd, const char *name, char *error)
     return text;
 }
 
+static int valid_component(const char *name)
+{
+    if (name[0] == '\0' || strlen(name) > NAME_MAX) {
+        return 0;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
+    if (strncmp(name, ".vimsync-", strlen(".vimsync-")) == 0) {
+        return 0;
+    }
+    if (strpbrk(name, "\r\n\t") != NULL) {
+        return 0;
+    }
+    return 1;
+}
+
 int document_open(struct document *doc, int root_fd, const char *root_path,
                   const char *path, char *error)
 {
@@ -98,17 +115,38 @@ int document_open(struct document *doc, int root_fd, const char *root_path,
         return -1;
     }
 
-    const char *name = path + root_length + 1;
-    if (name[0] == '\0' || strlen(name) > NAME_MAX || strchr(name, '/') != NULL) {
-        snprintf(error, DOCUMENT_ERROR_SIZE,
-                 "Choose a file directly inside the shared folder for now");
-        return -1;
-    }
+    char relative[DOCUMENT_MAX_PATH_LENGTH + 1];
+    strcpy(relative, path + root_length + 1);
 
     // Keep the server's folder open when this document closes.
     int dir_fd = openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) {
         return system_error(error, "Open shared folder");
+    }
+    char *name = relative;
+    while (1) {
+        char *slash = strchr(name, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+        }
+        if (!valid_component(name)) {
+            snprintf(error, DOCUMENT_ERROR_SIZE, "Invalid or reserved path component");
+            close(dir_fd);
+            return -1;
+        }
+        if (slash == NULL) {
+            break;
+        }
+        int next_fd = openat(dir_fd, name,
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next_fd < 0) {
+            system_error(error, "Open directory");
+            close(dir_fd);
+            return -1;
+        }
+        close(dir_fd);
+        dir_fd = next_fd;
+        name = slash + 1;
     }
     char *text = read_file(dir_fd, name, error);
     if (text == NULL) {

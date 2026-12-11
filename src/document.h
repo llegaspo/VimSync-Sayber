@@ -18,7 +18,7 @@ struct document {
     unsigned users;
 };
 
-// Open a file directly inside the shared folder; returns 0 or -1.
+// Open a shared file; returns 0 on success or -1 on failure.
 int document_open(struct document *doc, int root_fd, const char *root_path,
                   const char *path, char *error);
 

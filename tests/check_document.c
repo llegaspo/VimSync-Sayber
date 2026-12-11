@@ -67,6 +67,65 @@ static void check_refused(int root_fd, const char *root, const char *path)
     assert(fcntl(root_fd, F_GETFD) >= 0);
 }
 
+static void check_paths(int root_fd, const char *root, const char *path,
+                         const char *folder)
+{
+    char reserved[128];
+    snprintf(reserved, sizeof(reserved), "%s/.vimsync-history", root);
+    write_file(reserved, "Recovery\n", 9);
+    check_refused(root_fd, root, reserved);
+    assert(unlink(reserved) == 0);
+    assert(mkdir(reserved, 0700) == 0);
+    char previous[256];
+    snprintf(previous, sizeof(previous), "%s/previous", reserved);
+    write_file(previous, "Recovery\n", 9);
+    check_refused(root_fd, root, previous);
+    assert(unlink(previous) == 0);
+    assert(rmdir(reserved) == 0);
+
+    char nested[256];
+    snprintf(nested, sizeof(nested), "%s/notes.txt", folder);
+    write_file(nested, "Nested\n", 7);
+    check_open(root_fd, root, nested, "Nested\n");
+    char invalid[256];
+    snprintf(invalid, sizeof(invalid), "%s/../notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/./notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s//notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/notes.txt/", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/.vimsync-tmp-test", folder);
+    write_file(invalid, "Temporary\n", 10);
+    check_refused(root_fd, root, invalid);
+    assert(unlink(invalid) == 0);
+
+    char linked_folder[128];
+    snprintf(linked_folder, sizeof(linked_folder), "%s/linked-folder", root);
+    assert(symlink(folder, linked_folder) == 0);
+    snprintf(invalid, sizeof(invalid), "%s/notes.txt", linked_folder);
+    check_refused(root_fd, root, invalid);
+    assert(unlink(linked_folder) == 0);
+    assert(unlink(nested) == 0);
+
+    write_file(path, "Root\n", 5);
+    char hard_link[128];
+    snprintf(hard_link, sizeof(hard_link), "%s/hard-link", root);
+    assert(link(path, hard_link) == 0);
+    check_refused(root_fd, root, path);
+    check_refused(root_fd, root, hard_link);
+    assert(unlink(hard_link) == 0);
+    check_open(root_fd, root, path, "Root\n");
+
+    char pipe_path[128];
+    snprintf(pipe_path, sizeof(pipe_path), "%s/pipe", root);
+    assert(mkfifo(pipe_path, 0600) == 0);
+    check_refused(root_fd, root, pipe_path);
+    assert(unlink(pipe_path) == 0);
+    puts("PASS nested files, reserved paths, path components, linked folders, hard links and FIFOs");
+}
+
 int main(void)
 {
     char root[] = "/tmp/vimsync-open-XXXXXX";
@@ -127,6 +186,8 @@ int main(void)
     check_refused(root_fd, root, link_path);
     puts("PASS outside paths, traversal, relative paths, long paths, missing files, directories and symlinks");
 
+    check_paths(root_fd, root, path, folder);
+
     assert(unlink(link_path) == 0);
     assert(rmdir(folder) == 0);
     assert(unlink(path) == 0);
@@ -134,6 +195,6 @@ int main(void)
     assert(close(root_fd) == 0);
     assert(rmdir(root) == 0);
     puts("All document-opening checks passed.");
-    puts("PENDING reserved history paths, saving, permissions, history and conflicts.");
+    puts("PENDING saving, permissions, history and conflicts.");
     return 0;
 }
