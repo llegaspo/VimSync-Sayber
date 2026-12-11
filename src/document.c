@@ -243,6 +243,15 @@ static int open_history_folder(int dir_fd, const char *name)
     return openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
+static int save_conflict_copy(int dir_fd, const char *text)
+{
+    char name[96];
+    if (write_new_file(dir_fd, "conflict-", text, 0600, name, sizeof(name)) < 0) {
+        return -1;
+    }
+    return fsync(dir_fd);
+}
+
 static int save_history(struct document *doc, uint32_t base_revision, char *error)
 {
     int history_fd = open_history_folder(doc->dir_fd, ".vimsync-history");
@@ -258,7 +267,7 @@ static int save_history(struct document *doc, uint32_t base_revision, char *erro
     close(history_fd);
     int result = replace_file(backup_fd, "previous", doc->text, 0600);
     if (result == 0 && base_revision != doc->revision) {
-        result = replace_file(backup_fd, "conflict", doc->text, 0600);
+        result = save_conflict_copy(backup_fd, doc->text);
     }
     if (result < 0) {
         system_error(error, "Save history");
