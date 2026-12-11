@@ -28,7 +28,7 @@ static pid_t start_vim(const char *vim, const char *home, const char *probe,
     struct winsize size = {.ws_row = 24, .ws_col = 80};
     pid_t child = forkpty(terminal, NULL, NULL, &size);
     if (child == 0) {
-        /* Keep Vim's personal settings and cache inside the test directory. */
+        // Keep Vim's personal settings and cache inside the test directory.
         if (setenv("TERM", "xterm", 1) < 0 ||
             setenv("VIMINIT", "set nomore shortmess+=I", 1) < 0 ||
             setenv("HOME", home, 1) < 0 ||
@@ -41,6 +41,23 @@ static pid_t start_vim(const char *vim, const char *home, const char *probe,
         _exit(127);
     }
     return child;
+}
+
+// Drain Vim's screen output so a full terminal cannot block it.
+static void drain_vim_output(struct pollfd *output)
+{
+    if (poll(output, 1, 15) <= 0) {
+        return;
+    }
+
+    char buffer[1024];
+    ssize_t count = 0;
+    if (output->revents & POLLIN) {
+        count = read(output->fd, buffer, sizeof(buffer));
+    }
+    if (count == 0 || (count < 0 && errno != EINTR)) {
+        output->fd = -1;
+    }
 }
 
 static int wait_for_vim(pid_t child, int terminal)
@@ -66,17 +83,7 @@ static int wait_for_vim(pid_t child, int terminal)
             return 1;
         }
 
-        /* Drain Vim's screen output so a full terminal cannot block it. */
-        if (poll(&output, 1, 20) > 0) {
-            char buffer[1024];
-            ssize_t count = 0;
-            if (output.revents & POLLIN) {
-                count = read(terminal, buffer, sizeof(buffer));
-            }
-            if (count == 0 || (count < 0 && errno != EINTR)) {
-                output.fd = -1;
-            }
-        }
+        drain_vim_output(&output);
     }
 
     fprintf(stderr, "Vim did not exit within %d ms.\n", TIMEOUT_MS);
@@ -104,6 +111,42 @@ static int type_keys(int terminal, const char *keys)
     return 0;
 }
 
+static int wait_for_probe(int terminal, const char *probe)
+{
+    const char expected[] = "hello from VimSync";
+    struct pollfd output = {.fd = terminal, .events = POLLIN};
+    int64_t deadline = now_ms() + TIMEOUT_MS;
+
+    for (;;) {
+        FILE *file = fopen(probe, "rb");
+        if (file != NULL) {
+            char actual[sizeof(expected)];
+            size_t count = fread(actual, 1, sizeof(actual), file);
+            int matches = !ferror(file) && count == sizeof(expected) - 1 &&
+                          memcmp(actual, expected, sizeof(expected) - 1) == 0;
+            fclose(file);
+            if (matches) {
+                return 0;
+            }
+        } else if (errno != ENOENT) {
+            perror("open Vim probe");
+            return 1;
+        }
+
+        if (output.fd < 0) {
+            fprintf(stderr, "Vim closed its terminal before the probe contained \"%s\".\n",
+                    expected);
+            return 1;
+        }
+        if (now_ms() >= deadline) {
+            fprintf(stderr, "Vim probe did not contain \"%s\" within %d ms.\n",
+                    expected, TIMEOUT_MS);
+            return 1;
+        }
+        drain_vim_output(&output);
+    }
+}
+
 static int test_vim_buffer(int terminal, const char *probe)
 {
     struct pollfd output = {.fd = terminal, .events = POLLIN};
@@ -112,7 +155,7 @@ static int test_vim_buffer(int terminal, const char *probe)
         return 1;
     }
 
-    /* Escape leaves Insert mode, and carriage return runs each command. */
+    // Escape leaves Insert mode, and carriage return runs each command.
     const char keys[] = "ihello from VimSync\033"
                         ":call writefile(getline(1, '$'), $VS_TEST_PROBE, 'b')\r"
                         ":qa!\r";
@@ -120,24 +163,7 @@ static int test_vim_buffer(int terminal, const char *probe)
         return 1;
     }
 
-    sleep(1);
-    FILE *file = fopen(probe, "rb");
-    if (file == NULL) {
-        perror("open Vim probe");
-        return 1;
-    }
-
-    const char expected[] = "hello from VimSync";
-    char actual[sizeof(expected)];
-    size_t count = fread(actual, 1, sizeof(actual), file);
-    int matches = !ferror(file) && count == sizeof(expected) - 1 &&
-                  memcmp(actual, expected, sizeof(expected) - 1) == 0;
-    fclose(file);
-    if (!matches) {
-        fprintf(stderr, "Vim buffer did not match \"%s\".\n", expected);
-        return 1;
-    }
-    return 0;
+    return wait_for_probe(terminal, probe);
 }
 
 static int remove_test_entry(const char *path, const struct stat *info,
