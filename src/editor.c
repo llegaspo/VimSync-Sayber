@@ -3,6 +3,7 @@
 
 #include <lauxlib.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -65,12 +66,30 @@ int editor_buffer_is_loaded(lua_State *L, int buffer) {
   return (int)pop_number(L);
 }
 
-// First version: add "\n" after every line, apil ang last line.
+// Keep the buffer's line endings, apil ang final newline setting.
 char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   if (!editor_buffer_is_loaded(L, buffer)) {
     strcpy(error, "Buffer is not loaded");
     return NULL;
   }
+
+  // Vim removes line endings, so use 'fileformat' to put them back.
+  call_vim(L, "getbufvar", "is", buffer, "&fileformat");
+  const char *format = lua_tostring(L, -1);
+  const char *newline = NULL;
+  if (format != NULL && strcmp(format, "unix") == 0) {
+    newline = "\n";
+  } else if (format != NULL && strcmp(format, "dos") == 0) {
+    newline = "\r\n";
+  }
+  lua_pop(L, 1);
+  if (newline == NULL) {
+    strcpy(error, "Choose unix or dos fileformat");
+    return NULL;
+  }
+
+  call_vim(L, "getbufvar", "is", buffer, "&endofline");
+  bool last_line_has_newline = pop_number(L) != 0;
 
   call_vim(L, "getbufline", "iis", buffer, 1, "$"); // stack: list
   int list = lua_gettop(L); // where the list is on the stack
@@ -91,6 +110,12 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
     size_t length = 0;
     const char *line = lua_tolstring(L, -1, &length);
 
+    // The last line gets a newline only when 'endofline' is on.
+    size_t ending_length = 0;
+    if (i < line_count || last_line_has_newline) {
+      ending_length = strlen(newline);
+    }
+
     /*
       Vim shows a NUL byte inside a line as '\n', so that means binary data.
       A '\r' inside a line would break our line endings.
@@ -102,7 +127,7 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
       strcpy(error, "Buffer contains unsupported binary or text characters");
       return NULL;
     }
-    if (used + length + 1 > MAX_TEXT_SIZE) {
+    if (used + length + ending_length > MAX_TEXT_SIZE) {
       lua_pop(L, 2);
       free(text);
       strcpy(error, "Buffer exceeds 256 KiB");
@@ -111,8 +136,8 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
 
     memcpy(text + used, line, length);
     used += length;
-    text[used] = '\n';
-    used++;
+    memcpy(text + used, newline, ending_length);
+    used += ending_length;
     lua_pop(L, 1); // keep the list for the next line
   }
   lua_pop(L, 1);
