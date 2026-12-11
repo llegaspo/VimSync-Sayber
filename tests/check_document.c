@@ -220,6 +220,148 @@ static int check_saving(int root_fd, const char *root, const char *path)
     return failures;
 }
 
+static void clear_history(const char *root)
+{
+    char history[128];
+    snprintf(history, sizeof(history), "%s/.vimsync-history", root);
+    char folder[256];
+    snprintf(folder, sizeof(folder), "%s/notes.txt", history);
+    DIR *dir = opendir(folder);
+    if (dir == NULL) {
+        assert(errno == ENOENT);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+        assert(unlink(path) == 0);
+    }
+    assert(closedir(dir) == 0);
+    assert(rmdir(folder) == 0);
+    assert(rmdir(history) == 0);
+}
+
+static int count_conflicts(const char *folder, int *first, int *second)
+{
+    *first = 0;
+    *second = 0;
+    int count = 0;
+    DIR *dir = opendir(folder);
+    assert(dir != NULL);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, "conflict") != 0 &&
+            strncmp(entry->d_name, "conflict-", strlen("conflict-")) != 0) {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+        struct stat info;
+        assert(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600);
+        if (file_equals(path, "Writer A\n")) {
+            (*first)++;
+        } else if (file_equals(path, "Writer B\n")) {
+            (*second)++;
+        } else {
+            fprintf(stderr, "FAIL unexpected conflict contents: %s\n", path);
+            exit(1);
+        }
+        count++;
+    }
+    assert(closedir(dir) == 0);
+    return count;
+}
+
+static int check_history(int root_fd, const char *root, const char *path,
+                         const char *other_folder)
+{
+    clear_history(root);
+    write_file(path, "Start\n", 6);
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE];
+    assert(document_open(&doc, root_fd, root, path, error) == 0);
+    assert(document_apply_edit(&doc, "Writer A\n", 1, error) == 1);
+    char history[128];
+    snprintf(history, sizeof(history), "%s/.vimsync-history", root);
+    char folder[256];
+    snprintf(folder, sizeof(folder), "%s/notes.txt", history);
+    char previous[512];
+    snprintf(previous, sizeof(previous), "%s/previous", folder);
+    if (access(previous, F_OK) < 0) {
+        fprintf(stderr, "FAIL previous history copy was not created\n");
+        document_close(&doc);
+        return 1;
+    }
+    assert(file_equals(previous, "Start\n"));
+    struct stat info;
+    assert(stat(history, &info) == 0 && (info.st_mode & 0777) == 0700);
+    assert(stat(folder, &info) == 0 && (info.st_mode & 0777) == 0700);
+    assert(stat(previous, &info) == 0 && (info.st_mode & 0777) == 0600);
+    int first;
+    int second;
+    assert(count_conflicts(folder, &first, &second) == 0);
+    assert(document_apply_edit(&doc, "Writer A\n", 1, error) == 0);
+    assert(file_equals(previous, "Start\n"));
+    assert(count_conflicts(folder, &first, &second) == 0);
+    assert(document_apply_edit(&doc, "Writer B\n", 1, error) == 1);
+    assert(file_equals(path, "Writer B\n") && doc.revision == 3);
+    assert(file_equals(previous, "Writer A\n"));
+    assert(count_conflicts(folder, &first, &second) == 1);
+    assert(first == 1 && second == 0);
+    assert(document_apply_edit(&doc, "Writer C\n", 1, error) == 1);
+    assert(file_equals(path, "Writer C\n") && doc.revision == 4);
+    assert(file_equals(previous, "Writer B\n"));
+    int count = count_conflicts(folder, &first, &second);
+    int failures = 0;
+    if (count != 2 || first != 1 || second != 1) {
+        fprintf(stderr, "FAIL conflicts: expected 2 copies, found %d (first=%d, second=%d)\n",
+                count, first, second);
+        failures++;
+    } else {
+        puts("PASS two stale saves retain both displaced texts");
+    }
+    document_close(&doc);
+    assert(document_open(&doc, root_fd, root, path, error) == 0);
+    assert(strcmp(doc.text, "Writer C\n") == 0 && doc.revision == 1);
+    assert(count_conflicts(folder, &first, &second) == count);
+    assert(document_apply_edit(&doc, "Restart\n", 1, error) == 1);
+    assert(file_equals(previous, "Writer C\n"));
+    assert(count_conflicts(folder, &first, &second) == count);
+    document_close(&doc);
+    clear_history(root);
+
+    write_file(path, "Safe\n", 5);
+    assert(document_open(&doc, root_fd, root, path, error) == 0);
+    write_file(history, "Blocked\n", 8);
+    assert(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    assert(error[0] != '\0');
+    assert(file_equals(path, "Safe\n") && strcmp(doc.text, "Safe\n") == 0);
+    assert(doc.revision == 1);
+    assert(unlink(history) == 0);
+    assert(symlink(other_folder, history) == 0);
+    assert(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    assert(file_equals(path, "Safe\n") && doc.revision == 1);
+    assert(unlink(history) == 0);
+    assert(mkdir(history, 0700) == 0);
+    assert(symlink(other_folder, folder) == 0);
+    assert(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    assert(file_equals(path, "Safe\n") && doc.revision == 1);
+    assert(unlink(folder) == 0);
+    assert(mkdir(folder, 0700) == 0);
+    assert(mkdir(previous, 0700) == 0);
+    assert(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    assert(file_equals(path, "Safe\n") && doc.revision == 1);
+    assert(rmdir(previous) == 0);
+    document_close(&doc);
+    clear_history(root);
+    puts("PASS previous text, private history, reopening and failed-history saves");
+    return failures;
+}
+
 int main(void)
 {
     char root[] = "/tmp/vimsync-open-XXXXXX";
@@ -282,6 +424,7 @@ int main(void)
 
     check_paths(root_fd, root, path, folder);
     int failures = check_saving(root_fd, root, path);
+    failures += check_history(root_fd, root, path, folder);
 
     assert(unlink(link_path) == 0);
     assert(rmdir(folder) == 0);
@@ -289,7 +432,8 @@ int main(void)
     assert(unlink(outside) == 0);
     assert(close(root_fd) == 0);
     assert(rmdir(root) == 0);
-    puts("All document-opening checks passed.");
-    puts("PENDING history and conflicts.");
+    if (failures == 0) {
+        puts("All document checks passed.");
+    }
     return failures == 0 ? 0 : 1;
 }
