@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -g
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
 BUILD = build
 
-.PHONY: all check-lua
+.PHONY: all check-lua test
 all: check-lua $(BUILD)
 
 # Run a Lua command so this also catches a missing dynamic Lua library.
@@ -20,3 +20,9 @@ $(BUILD):
 $(BUILD)/%.o: %.c
 	@mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -c "$<" -o "$@"
+
+test: all $(BUILD)/test-suite
+	"$(BUILD)/test-suite" "$(VIM_BIN)"
+
+$(BUILD)/test-suite: $(BUILD)/tests/test.o
+	$(CC) $(LDFLAGS) -o "$@" "$<" -lutil $(LDLIBS)
