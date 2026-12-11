@@ -1,6 +1,7 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include <errno.h>
+#include <ftw.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -20,15 +21,19 @@ static int64_t now_ms(void)
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static pid_t start_vim(const char *vim, int *terminal)
+static pid_t start_vim(const char *vim, const char *home, int *terminal)
 {
     struct winsize size = {.ws_row = 24, .ws_col = 80};
     pid_t child = forkpty(terminal, NULL, NULL, &size);
     if (child == 0) {
-        if (setenv("TERM", "xterm", 1) < 0) {
+        /* Keep Vim's personal settings and cache inside the test directory. */
+        if (setenv("TERM", "xterm", 1) < 0 ||
+            setenv("VIMINIT", "set nomore shortmess+=I", 1) < 0 ||
+            setenv("HOME", home, 1) < 0 ||
+            setenv("XDG_CONFIG_HOME", home, 1) < 0 ||
+            setenv("XDG_CACHE_HOME", home, 1) < 0) {
             _exit(126);
         }
-        /* Use normal Vim startup, with an explicit command to quit. */
         execlp(vim, vim, "-i", "NONE", "-c", "qa!", (char *)NULL);
         _exit(127);
     }
@@ -78,6 +83,15 @@ static int wait_for_vim(pid_t child, int terminal)
     return 1;
 }
 
+static int remove_test_entry(const char *path, const struct stat *info,
+                             int type, struct FTW *entry)
+{
+    (void)info;
+    (void)type;
+    (void)entry;
+    return remove(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -85,15 +99,27 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int terminal;
-    pid_t child = start_vim(argv[1], &terminal);
-    if (child < 0) {
-        perror("forkpty");
+    char home[] = "/tmp/vimsync-test-XXXXXX";
+    if (mkdtemp(home) == NULL) {
+        perror("mkdtemp");
         return 1;
     }
 
-    int result = wait_for_vim(child, terminal);
-    close(terminal);
+    int result = 1;
+    int terminal;
+    pid_t child = start_vim(argv[1], home, &terminal);
+    if (child < 0) {
+        perror("forkpty");
+    } else {
+        result = wait_for_vim(child, terminal);
+        close(terminal);
+    }
+
+    if (nftw(home, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) < 0) {
+        perror("remove temporary Vim home");
+        return 1;
+    }
+
     if (result == 0) {
         puts("PASS Vim started and exited in a pseudo-terminal");
     }
