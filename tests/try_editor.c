@@ -12,6 +12,23 @@
   :lua assert(package.loadlib('/tmp/try_editor.so', 'luaopen_try_editor'))()
   :TryEditorLoaded   prints 1 if this buffer is loaded, 0 if not
   :TryEditorRead /tmp/current.txt   saves the text returned by editor_read_buffer()
+
+  Read check (run in a shell after building):
+  (
+    set -e
+    read_check_dir=$(mktemp -d /tmp/vimsync-read.XXXXXX)
+    printf 'one\ntwo\n' > "$read_check_dir/lf"
+    printf 'one\r\ntwo\r\n' > "$read_check_dir/crlf"
+    printf 'one\ntwo' > "$read_check_dir/no-eol"
+    printf 'one\r\ntwo' > "$read_check_dir/crlf-no-eol"
+    for name in lf crlf no-eol crlf-no-eol; do
+      vim -Nu NONE -i NONE -n -es "$read_check_dir/$name" \
+        "+lua assert(package.loadlib('/tmp/try_editor.so', 'luaopen_try_editor'))()" \
+        "+TryEditorRead $read_check_dir/$name.out" '+qa!'
+      cmp "$read_check_dir/$name" "$read_check_dir/$name.out"
+    done
+    printf 'PASS: all four files kept their exact bytes\n'
+  )
  */
 #include "editor.h"
 
