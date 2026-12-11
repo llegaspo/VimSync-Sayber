@@ -22,6 +22,10 @@ struct document {
 int document_open(struct document *doc, int root_fd, const char *root_path,
                   const char *path, char *error);
 
+// Returns 1 if saved, 0 if unchanged, or -1 if it failed.
+int document_apply_edit(struct document *doc, const char *new_text,
+                        uint32_t base_revision, char *error);
+
 void document_close(struct document *doc);
 
 #endif

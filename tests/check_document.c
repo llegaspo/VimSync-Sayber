@@ -2,6 +2,7 @@
 #include "document.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -126,6 +127,99 @@ static void check_paths(int root_fd, const char *root, const char *path,
     puts("PASS nested files, reserved paths, path components, linked folders, hard links and FIFOs");
 }
 
+static int file_equals(const char *path, const char *expected)
+{
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    size_t length = strlen(expected);
+    char *text = malloc(length + 1);
+    assert(text != NULL);
+    size_t used = 0;
+    while (used < length + 1) {
+        ssize_t count = read(fd, text + used, length + 1 - used);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        assert(count >= 0);
+        if (count == 0) {
+            break;
+        }
+        used += (size_t)count;
+    }
+    assert(close(fd) == 0);
+    int equal = used == length && memcmp(text, expected, length) == 0;
+    free(text);
+    return equal;
+}
+
+static int check_saving(int root_fd, const char *root, const char *path)
+{
+    write_file(path, "Before\n", 7);
+    assert(chmod(path, 0640) == 0);
+    struct stat before;
+    assert(stat(path, &before) == 0);
+    int old_fd = open(path, O_RDONLY);
+    assert(old_fd >= 0);
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE];
+    assert(document_open(&doc, root_fd, root, path, error) == 0);
+    assert(document_apply_edit(&doc, "After\n", 1, error) == 1);
+    assert(file_equals(path, "After\n"));
+    assert(strcmp(doc.text, "After\n") == 0 && doc.revision == 2);
+    char old_text[16];
+    assert(read(old_fd, old_text, sizeof(old_text)) == 7);
+    assert(memcmp(old_text, "Before\n", 7) == 0);
+    assert(close(old_fd) == 0);
+    struct stat after;
+    assert(stat(path, &after) == 0);
+    int failures = 0;
+    if ((before.st_mode & 0777) != (after.st_mode & 0777)) {
+        fprintf(stderr, "FAIL permissions: before %03o, after %03o\n",
+                (unsigned)(before.st_mode & 0777), (unsigned)(after.st_mode & 0777));
+        failures++;
+    } else {
+        puts("PASS file permissions preserved");
+    }
+    assert(document_apply_edit(&doc, "After\n", 1, error) == 0);
+    assert(doc.revision == 2);
+    assert(document_apply_edit(&doc, "", 2, error) == 1);
+    assert(file_equals(path, "") && doc.text[0] == '\0' && doc.revision == 3);
+    char *large = malloc(262146);
+    assert(large != NULL);
+    memset(large, 'x', 262145);
+    large[262145] = '\0';
+    assert(document_apply_edit(&doc, large, 3, error) == -1);
+    assert(error[0] != '\0');
+    assert(file_equals(path, "") && doc.revision == 3);
+    large[262144] = '\0';
+    assert(document_apply_edit(&doc, large, 3, error) == 1);
+    assert(file_equals(path, large) && doc.revision == 4);
+    free(large);
+    write_file(path, "External\n", 9);
+    assert(document_apply_edit(&doc, "Do not overwrite\n", 4, error) == -1);
+    assert(error[0] != '\0');
+    assert(file_equals(path, "External\n") && doc.revision == 4);
+    document_close(&doc);
+    assert(chmod(path, 0440) == 0);
+    assert(document_open(&doc, root_fd, root, path, error) == 0);
+    assert(document_apply_edit(&doc, "Read only\n", 1, error) == -1);
+    assert(file_equals(path, "External\n") && doc.revision == 1);
+    assert(chmod(path, 0640) == 0);
+    doc.revision = UINT32_MAX;
+    assert(document_apply_edit(&doc, "No wrap\n", UINT32_MAX, error) == -1);
+    assert(file_equals(path, "External\n") && doc.revision == UINT32_MAX);
+    document_close(&doc);
+    DIR *dir = opendir(root);
+    assert(dir != NULL);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        assert(strncmp(entry->d_name, ".vimsync-tmp-", strlen(".vimsync-tmp-")) != 0);
+    }
+    assert(closedir(dir) == 0);
+    puts("PASS atomic saves, empty saves, no-op edits, size limits and rejected edits");
+    return failures;
+}
+
 int main(void)
 {
     char root[] = "/tmp/vimsync-open-XXXXXX";
@@ -187,6 +281,7 @@ int main(void)
     puts("PASS outside paths, traversal, relative paths, long paths, missing files, directories and symlinks");
 
     check_paths(root_fd, root, path, folder);
+    int failures = check_saving(root_fd, root, path);
 
     assert(unlink(link_path) == 0);
     assert(rmdir(folder) == 0);
@@ -195,6 +290,6 @@ int main(void)
     assert(close(root_fd) == 0);
     assert(rmdir(root) == 0);
     puts("All document-opening checks passed.");
-    puts("PENDING saving, permissions, history and conflicts.");
-    return 0;
+    puts("PENDING history and conflicts.");
+    return failures == 0 ? 0 : 1;
 }
