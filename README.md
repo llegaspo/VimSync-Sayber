@@ -1,7 +1,7 @@
 # VimSync-Sayber
 
-A CMSC 137 networking course project for collaborative text editing in Vim and
-Neovim. Editors connect to a TCP server to share changes to a document.
+A CMSC 137 networking course project for collaborative text editing in Vim.
+Each Vim connects to a TCP server to share changes to a document.
 
 ## Server and files on disk
 
