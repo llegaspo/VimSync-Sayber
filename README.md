@@ -89,6 +89,44 @@ The server uses TCP port 4545 by default. To use another port, start the
 server with `-p 5050` and add the port to the address, as in
 `192.168.1.123:5050:/home/user/course-share/notes.txt`.
 
+### Classroom demo script
+
+The demo takes about five minutes. It uses the server laptop and two Vims,
+called A and B, started as in steps 3 to 5 above. A can run in a second
+terminal on the server laptop. Both Vims open the same `notes.txt`, which
+starts with the lines `one`, `two` and `three`.
+
+1. **Live updates.** In A, press `i` and type `Hello ` at the start of line 1.
+   Do not press Escape yet. B shows `Hello one` while A is still in Insert
+   mode. Press Escape in A.
+2. **Both directions.** In B, press `o` and type a new line, then press
+   Escape. The line appears in A.
+3. **One conflict on purpose.** In the server's terminal, press Ctrl-Z to
+   pause the server. Within the next ten seconds, add ` from A` to line 2 in
+   A and ` from B` to line 3 in B, and press Escape in both. Then type `fg`
+   and press Enter in the server's terminal. Both edits were based on the same
+   revision, so the one the server reads second replaces the whole file, and
+   the other change leaves the shared text. Keep the pause under ten seconds,
+   because each Vim waits at most that long for the server to answer an edit
+   before it disconnects.
+4. **Nothing is lost.** One Vim prints
+   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, the text it had
+   not yet saved. On the server laptop, the replaced text is in a conflict
+   copy.
+
+   ```sh
+   ls ~/course-share/.vimsync-history/notes.txt/
+   cat ~/course-share/.vimsync-history/notes.txt/conflict-*
+   ```
+
+5. **Status.** Run `:VimSyncStatus` in each Vim. It prints the address, the
+   current revision, whether the last edit is saved, and the latest recovery
+   copy, for example
+   `192.168.1.123:/home/user/course-share/notes.txt | revision 5 | synced`.
+6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab,
+   then `:qa` to exit Vim. Press Ctrl-C in the server's terminal to stop the
+   server, and run `cat ~/course-share/notes.txt` to show the final text.
+
 ### One EDIT and its SAVED reply, byte by byte
 
 Every message starts with a 12-byte header, followed by the text. These bytes
