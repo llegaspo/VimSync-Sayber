@@ -8,19 +8,109 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "editor.h"
 #include "network.h"
 #include "protocol.h"
 
 #define OPEN_TIMEOUT_MS 5000
+#define SYNC_INTERVAL_MS 75
 
 static struct sync_session {
     int fd;
+    int buffer;
+    int timer;
+    uint32_t revision;
+    struct connection conn;
     // Local text, pending edit, and last server snapshot.
     char *local_text;
     char *sent_text;
     char *server_text;
     bool dirty;
-} session = {.fd = -1};
+} session = {.fd = -1, .timer = -1};
+
+static void push_vim_function(lua_State *L, const char *name)
+{
+    lua_getglobal(L, "vim");
+    lua_getfield(L, -1, name);
+    lua_remove(L, -2);
+}
+
+static void stop_sync_timer(lua_State *L)
+{
+    if (session.timer >= 0) {
+        push_vim_function(L, "call");
+        lua_pushliteral(L, "timer_stop");
+        lua_pushinteger(L, session.timer);
+        session.timer = -1;
+        lua_call(L, 2, 0);
+    }
+}
+
+static int sync_buffer(lua_State *L)
+{
+    char error[ERROR_SIZE];
+    char *text = editor_read_buffer(L, session.buffer, error);
+    if (text == NULL) {
+        return luaL_error(L, "%s", error);
+    }
+
+    free(session.local_text);
+    session.local_text = text;
+    const char *known = session.sent_text != NULL ? session.sent_text : session.server_text;
+    session.dirty = strcmp(text, known) != 0;
+
+    if (session.dirty && session.sent_text == NULL) {
+        char *sent = strdup(text);
+        if (sent == NULL) {
+            return luaL_error(L, "Could not copy the edit");
+        }
+        size_t queued = session.conn.outgoing.length;
+        if (queue_message(&session.conn, MSG_EDIT, session.revision, sent) < 0) {
+            int queue_error = errno;
+            session.conn.outgoing.length = queued;
+            free(sent);
+            return luaL_error(L, "Could not queue the edit: %s", strerror(queue_error));
+        }
+        session.sent_text = sent;
+        session.dirty = false;
+    }
+
+    if (send_bytes(&session.conn, session.fd) < 0) {
+        return luaL_error(L, "Could not send the edit: %s", strerror(errno));
+    }
+    return 0;
+}
+
+static int on_sync_timer(lua_State *L)
+{
+    // Wait for the server's initial file before reading a buffer.
+    if (session.fd < 0 || session.buffer == 0 || session.server_text == NULL) {
+        return 0;
+    }
+
+    lua_pushcfunction(L, sync_buffer);
+    if (lua_pcall(L, 0, 0, 0) != 0) {
+        stop_sync_timer(L);
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int start_sync_timer(lua_State *L)
+{
+    push_vim_function(L, "call");
+    lua_pushliteral(L, "timer_start");
+    lua_pushinteger(L, SYNC_INTERVAL_MS);
+    lua_pushcfunction(L, on_sync_timer);
+
+    push_vim_function(L, "dict");
+    lua_newtable(L);
+    lua_pushinteger(L, -1);
+    lua_setfield(L, -2, "repeat");
+    lua_call(L, 1, 1);
+    lua_call(L, 4, 1);
+    return 1;
+}
 
 static int save_draft(const char *text, char path[PATH_MAX])
 {
@@ -128,14 +218,34 @@ static int vimsync_connect(lua_State *L)
         return luaL_error(L, "Open request: %s", strerror(error));
     }
 
+    lua_pushcfunction(L, start_sync_timer);
+    if (lua_pcall(L, 0, 1, 0) != 0) {
+        close(fd);
+        return lua_error(L);
+    }
+    int timer = (int)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    if (timer <= 0) {
+        close(fd);
+        return luaL_error(L, "Could not start the sync timer");
+    }
+
     session.fd = fd;
+    session.timer = timer;
     lua_pushliteral(L, "Requested file from server");
     return 1;
 }
 
 static int vimsync_status(lua_State *L)
 {
-    lua_pushstring(L, session.fd >= 0 ? "Waiting for file" : "Disconnected");
+    const char *status = "Disconnected";
+    if (session.fd >= 0) {
+        status = session.buffer == 0 ? "Waiting for file" : "Connected";
+        if (session.timer < 0) {
+            status = "Sync paused";
+        }
+    }
+    lua_pushstring(L, status);
     return 1;
 }
 
@@ -151,21 +261,21 @@ static int vimsync_disconnect(lua_State *L)
         lua_pushliteral(L, "Disconnected");
     }
 
+    stop_sync_timer(L);
     if (session.fd >= 0) {
         close(session.fd);
     }
+    connection_free(&session.conn);
     free(session.local_text);
     free(session.sent_text);
     free(session.server_text);
-    session = (struct sync_session){.fd = -1};
+    session = (struct sync_session){.fd = -1, .timer = -1};
     return 1;
 }
 
 static void vim_command(lua_State *L, const char *command)
 {
-    lua_getglobal(L, "vim");
-    lua_getfield(L, -1, "command");
-    lua_remove(L, -2);
+    push_vim_function(L, "command");
     lua_pushstring(L, command);
     lua_call(L, 1, 0);
 }
