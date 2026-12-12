@@ -127,6 +127,39 @@ starts with the lines `one`, `two` and `three`.
    then `:qa` to exit Vim. Press Ctrl-C in the server's terminal to stop the
    server, and run `cat ~/course-share/notes.txt` to show the final text.
 
+### Troubleshooting the LAN demo
+
+These are the messages we saw while testing the steps above, what caused each
+one, and how to fix it. Vim prints its messages at the bottom of the screen.
+
+- `VimSync: Disconnected: Connection: Connection refused` in Vim. Nothing is
+  listening on that address and port. The usual cause is a server started
+  without `-b`, which listens only on `127.0.0.1` and prints
+  `VimSync listening on 127.0.0.1 port 4545`. Restart it with `-b` and the
+  server laptop's LAN address, or `-b 0.0.0.0`. Also check that the address
+  and port typed in Vim match the ones the server printed.
+- `VimSync: Disconnected: Timed out waiting for the server` in Vim, about five
+  seconds after starting. The address is reachable, but nothing answers. A
+  firewall on the server laptop is dropping the connection; allow the port as
+  in step 4.
+- `VimSync: Disconnected: Open file: No such file or directory` in Vim. The
+  folder is right but the file name is not. Copy the path printed by
+  `realpath` in step 2.
+- `VimSync: Disconnected: Use an absolute server file path inside the shared
+  directory` in Vim. The path is outside the folder given to the server.
+  Shared files must be inside that folder.
+- `vimsync: "...:~/notes.txt" is not a valid address.` from the launcher. The
+  path must start with `/`. Write the full path from step 2 instead of `~`.
+- `TCP listener: Address already in use` from the server. Another server is
+  already using the port, often one left running in another terminal. Stop it
+  with Ctrl-C, or start the new one with another port such as `-p 5050`.
+- `TCP listener: Cannot assign requested address` from the server. The
+  address after `-b` does not belong to this laptop. Run `hostname -I` again,
+  because the LAN address can change after reconnecting to Wi-Fi.
+- `Lock shared directory: Resource temporarily unavailable` from the server.
+  Another server is already serving the same folder. Use that server, or stop
+  it first.
+
 ### One EDIT and its SAVED reply, byte by byte
 
 Every message starts with a 12-byte header, followed by the text. These bytes
