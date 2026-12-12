@@ -48,11 +48,12 @@ and the protocol sends plain text, so use a network you trust.
    ```
 
 2. On the server laptop, create a folder that holds only the group's files,
-   put the shared file in it, and print the file's absolute path.
+   put the shared file in it, and print the file's absolute path. The file
+   starts with the three lines that the demo script below uses.
 
    ```sh
    mkdir -p ~/course-share
-   printf 'hello\n' > ~/course-share/notes.txt
+   printf 'one\ntwo\nthree\n' > ~/course-share/notes.txt
    realpath ~/course-share/notes.txt
    ```
 
@@ -93,8 +94,10 @@ server with `-p 5050` and add the port to the address, as in
 
 The demo takes about five minutes. It uses the server laptop and two Vims,
 called A and B, started as in steps 3 to 5 above. A can run in a second
-terminal on the server laptop. Both Vims open the same `notes.txt`, which
-starts with the lines `one`, `two` and `three`.
+terminal on the server laptop. Both Vims open the same `notes.txt` from step
+2, which starts with the lines `one`, `two` and `three`. Before the class,
+run the whole script once and create the file again afterwards, so the demo
+starts from the same three lines.
 
 1. **Live updates.** In A, press `i` and type `Hello ` at the start of line 1.
    Do not press Escape yet. B shows `Hello one` while A is still in Insert
@@ -109,10 +112,10 @@ starts with the lines `one`, `two` and `three`.
    the other change leaves the shared text. Keep the pause under ten seconds,
    because each Vim waits at most that long for the server to answer an edit
    before it disconnects.
-4. **Nothing is lost.** One Vim prints
-   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, the text it had
-   not yet saved. On the server laptop, the replaced text is in a conflict
-   copy.
+4. **Nothing is lost.** The Vim whose change stayed in the file prints
+   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, because the other
+   change reached it before its own edit was saved. The other Vim's change is
+   in a conflict copy on the server laptop.
 
    ```sh
    ls ~/course-share/.vimsync-history/notes.txt/
@@ -120,12 +123,14 @@ starts with the lines `one`, `two` and `three`.
    ```
 
 5. **Status.** Run `:VimSyncStatus` in each Vim. It prints the address, the
-   current revision, whether the last edit is saved, and the latest recovery
-   copy, for example
+   current revision and whether the last edit is saved, for example
    `192.168.1.123:/home/user/course-share/notes.txt | revision 5 | synced`.
-6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab,
-   then `:qa` to exit Vim. Press Ctrl-C in the server's terminal to stop the
-   server, and run `cat ~/course-share/notes.txt` to show the final text.
+   Both Vims show the same revision. The Vim from step 4 also ends the line
+   with `| recovery /tmp/vimsync-draft-...`.
+6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab.
+   Vim stays open with an empty tab, so run `:qa` to exit it. Press Ctrl-C in
+   the server's terminal to stop the server, and run
+   `cat ~/course-share/notes.txt` to show the final text.
 
 ### Troubleshooting the LAN demo
 
