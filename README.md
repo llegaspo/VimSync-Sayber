@@ -20,24 +20,17 @@ the launcher starts Vim with the plugin loaded. The source files are
 
 ### Setting up a clean checkout
 
-These steps were checked on a fresh clone on Ubuntu 24.04 with Vim 9.1
-(`vim-nox`, which embeds LuaJIT) and GCC 13.
+On Ubuntu 24.04, install the compiler, Make, and Vim with Lua support.
 
 ```sh
-sudo apt install build-essential pkg-config libluajit-5.1-dev vim-nox
-export LANG=C.UTF-8      # or any other UTF-8 locale, see below
-make
-make test                # runs the tests in Vim over real TCP
+sudo apt install build-essential vim-nox
 ```
 
 - Vim must use UTF-8. If the terminal has no UTF-8 locale (`echo $LANG` prints
   nothing or `C`), Vim starts in `latin1` and refuses to connect with "Set the
-  editor encoding to utf-8 before connecting", which also makes `make test`
-  fail. Set `LANG=C.UTF-8` first, or add `set encoding=utf-8` to your
-  `~/.vimrc`.
-- Vim needs `+lua`. `vim-nox` on Debian and Ubuntu embeds LuaJIT, so
-  `libluajit-5.1-dev` is enough. The Makefile asks Vim which Lua it has, so no
-  extra option is needed.
+  editor encoding to utf-8 before connecting". Set `LANG=C.UTF-8` first, or
+  add `set encoding=utf-8` to your `~/.vimrc`.
+- Vim needs `+lua`. On Debian and Ubuntu, `vim-nox` embeds LuaJIT.
 - Addresses use a numeric IP, not a host name: `127.0.0.1:/path` works, while
   `localhost:/path` is accepted by the launcher but fails to connect.
 
@@ -82,3 +75,14 @@ TCP is a stream of bytes, so one `read()` can return half of a message or two
 messages together. `next_message()` in `src/protocol.c` keeps the received
 bytes in a queue and only takes a message out once the length in its header
 says all of it has arrived.
+
+## Verification
+
+Run the team harness with GNU Make, a C11 compiler, and Vim with `+lua`.
+
+```sh
+make test
+```
+
+The harness starts Vim in a pseudo-terminal, types a line, and verifies the
+text Vim writes to a temporary probe file.
