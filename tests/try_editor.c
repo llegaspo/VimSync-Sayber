@@ -3,9 +3,9 @@
   Temporary ra ni. Member 5's two-Vim test replaces it in phase 2.
 
   Build from the repo root:
-  cc -std=c11 -Wall -Wextra -Wpedantic -fPIC -shared -Isrc tests/try_editor.c
-  src/editor.c src/protocol.c -o /tmp/try_editor.so $(pkg-config --cflags --libs
-  lua5.5)
+  cc -std=c11 -Wall -Wextra -Wpedantic -fPIC -shared -Isrc \
+    tests/try_editor.c src/editor.c src/protocol.c -o /tmp/try_editor.so \
+    $(pkg-config --cflags --libs lua5.5)
 
   This cc line is for Vim with Lua 5.5. Check yours with :lua print(_VERSION).
   If it says Lua 5.1, your Vim uses LuaJIT, so write luajit instead of lua5.5.
@@ -13,13 +13,13 @@
   In Vim:
   :lua assert(package.loadlib('/tmp/try_editor.so', 'luaopen_try_editor'))()
   :TryEditorLoaded   prints 1 if this buffer is loaded, 0 if not
-  :TryEditorRead /tmp/current.txt   saves the text returned by
-  editor_read_buffer() :TryEditorReplace /tmp/replacement.txt   replaces lines
-  using text from a file
+  :TryEditorRead /tmp/current.txt   saves the buffer's text in a file
+  :TryEditorReplace /tmp/new.txt   puts a file's text in the buffer
 
   Read check (run in a shell after building):
   (
     set -e
+    module=/tmp/try_editor.so
     read_check_dir=$(mktemp -d /tmp/vimsync-read.XXXXXX)
     printf 'one\ntwo\n' > "$read_check_dir/lf"
     printf 'one\r\ntwo\r\n' > "$read_check_dir/crlf"
@@ -27,8 +27,7 @@
     printf 'one\r\ntwo' > "$read_check_dir/crlf-no-eol"
     for name in lf crlf no-eol crlf-no-eol; do
       vim -Nu NONE -i NONE -n -es "$read_check_dir/$name" \
-        "+lua assert(package.loadlib('/tmp/try_editor.so',
-  'luaopen_try_editor'))()" \
+        "+lua assert(package.loadlib('$module', 'luaopen_try_editor'))()" \
         "+TryEditorRead $read_check_dir/$name.out" '+qa!'
       cmp "$read_check_dir/$name" "$read_check_dir/$name.out"
     done

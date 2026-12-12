@@ -1,4 +1,4 @@
-
+// editor.c - call Vim functions through Lua.
 #include "editor.h"
 
 #include <lauxlib.h>
@@ -141,8 +141,7 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   int list = lua_gettop(L); // where the list is on the stack
   long line_count = list_length(L, list);
 
-  // The text is never bigger than MAX_TEXT_SIZE, so make room once (+1 for
-  // '\0').
+  // The text fits in MAX_TEXT_SIZE, so make room once (+1 for '\0').
   char *text = malloc(MAX_TEXT_SIZE + 1);
   if (text == NULL) {
     lua_pop(L, 1);
