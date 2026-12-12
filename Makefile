@@ -16,6 +16,7 @@ LUA_LIBS = $$($(PKG_CONFIG) --libs "$(VIM_LUA_PKG)")
 
 WIRE_SOURCES = src/network.c src/protocol.c
 WIRE_HEADERS = src/network.h src/protocol.h
+WIRE_OBJECTS = $(WIRE_SOURCES:%.c=$(BUILD)/%.o)
 PLUGIN_SOURCES = src/plugin.c src/editor.c $(WIRE_SOURCES)
 PLUGIN = $(BUILD)/vim/$(VIM_LUA_VERSION)/vimsync.so
 
@@ -53,5 +54,7 @@ $(PLUGIN): $(PLUGIN_SOURCES) src/editor.h $(WIRE_HEADERS) | check-lua
 test: all $(BUILD)/test-suite
 	"$(BUILD)/test-suite" "$(VIM_BIN)"
 
-$(BUILD)/test-suite: $(BUILD)/tests/test.o
-	$(CC) $(LDFLAGS) -o "$@" "$<" -lutil $(LDLIBS)
+$(BUILD)/tests/test.o $(WIRE_OBJECTS): $(WIRE_HEADERS)
+
+$(BUILD)/test-suite: $(BUILD)/tests/test.o $(WIRE_OBJECTS)
+	$(CC) $(LDFLAGS) -o "$@" $^ -lutil $(LDLIBS)

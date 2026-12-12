@@ -84,5 +84,6 @@ Run the team harness with GNU Make, a C11 compiler, and Vim with `+lua`.
 make test
 ```
 
-The harness starts Vim in a pseudo-terminal, types a line, and verifies the
-text Vim writes to a temporary probe file.
+The suite checks wire framing, addresses, text validation, and message delivery
+over IPv4 loopback TCP. It also starts Vim in a pseudo-terminal, types a line,
+and verifies the text Vim writes to a temporary probe file.
