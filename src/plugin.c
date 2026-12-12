@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <lauxlib.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,14 +9,18 @@
 #include <unistd.h>
 
 #include "network.h"
+#include "protocol.h"
 
-// Local text, pending edit, and last server snapshot.
+#define OPEN_TIMEOUT_MS 5000
+
 static struct sync_session {
+    int fd;
+    // Local text, pending edit, and last server snapshot.
     char *local_text;
     char *sent_text;
     char *server_text;
     bool dirty;
-} session;
+} session = {.fd = -1};
 
 static int save_draft(const char *text, char path[PATH_MAX])
 {
@@ -49,16 +54,88 @@ static int save_draft(const char *text, char path[PATH_MAX])
     return 0;
 }
 
+static int wait_for_open_socket(int fd, int64_t deadline)
+{
+    struct pollfd socket = {.fd = fd, .events = POLLOUT};
+    for (;;) {
+        int64_t remaining = deadline - current_time_ms();
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+
+        int ready = poll(&socket, 1, (int)remaining);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            if (ready == 0) {
+                errno = ETIMEDOUT;
+            }
+            return -1;
+        }
+        if (socket.revents & POLLOUT) {
+            return 0;
+        }
+        if (finish_connecting(fd) == 0) {
+            errno = ECONNRESET;
+        }
+        return -1;
+    }
+}
+
+static int send_open_request(int fd, const char *path)
+{
+    struct connection conn = {0};
+    int result = queue_message(&conn, MSG_OPEN, 0, path);
+    int64_t deadline = current_time_ms() + OPEN_TIMEOUT_MS;
+    if (result == 0 &&
+        (wait_for_open_socket(fd, deadline) < 0 || finish_connecting(fd) < 0)) {
+        result = -1;
+    }
+    while (result == 0 && conn.outgoing.length > 0) {
+        result = send_bytes(&conn, fd);
+        if (result == 0 && conn.outgoing.length > 0) {
+            result = wait_for_open_socket(fd, deadline);
+        }
+    }
+
+    int error = errno;
+    connection_free(&conn);
+    errno = error;
+    return result;
+}
+
 static int vimsync_connect(lua_State *L)
 {
-    luaL_checkstring(L, 1);
-    lua_pushliteral(L, "Connecting is not available yet");
+    const char *target = luaL_checkstring(L, 1);
+    if (session.fd >= 0) {
+        return luaL_error(L, "Use :VimSyncDisconnect before joining another file");
+    }
+
+    struct address address;
+    if (parse_address(target, &address) < 0) {
+        return luaL_error(L, "Use IP:/absolute/server/path or IP:port:/absolute/server/path");
+    }
+
+    int fd = connect_to_server(address.host, address.port);
+    if (fd < 0) {
+        return luaL_error(L, "Connect: %s", strerror(errno));
+    }
+    if (send_open_request(fd, address.path) < 0) {
+        int error = errno;
+        close(fd);
+        return luaL_error(L, "Open request: %s", strerror(error));
+    }
+
+    session.fd = fd;
+    lua_pushliteral(L, "Requested file from server");
     return 1;
 }
 
 static int vimsync_status(lua_State *L)
 {
-    lua_pushliteral(L, "Disconnected");
+    lua_pushstring(L, session.fd >= 0 ? "Waiting for file" : "Disconnected");
     return 1;
 }
 
@@ -74,10 +151,13 @@ static int vimsync_disconnect(lua_State *L)
         lua_pushliteral(L, "Disconnected");
     }
 
+    if (session.fd >= 0) {
+        close(session.fd);
+    }
     free(session.local_text);
     free(session.sent_text);
     free(session.server_text);
-    session = (struct sync_session){0};
+    session = (struct sync_session){.fd = -1};
     return 1;
 }
 
