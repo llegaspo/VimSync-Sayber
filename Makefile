@@ -5,9 +5,12 @@ WARNINGS = -std=c11 -Wall -Wextra -Wpedantic
 COMPILE = $(CC) $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L -Isrc $(CFLAGS) $(WARNINGS)
 BUILD = build
 
-# Match the Lua package used by the local Vim.
-VIM_LUA_PKG = lua5.5
-VIM_LUA_VERSION = 5.5
+# Use Vim's Lua version for the module path and detect LuaJIT's package name.
+VIM_LUA_INFO := $(shell "$(VIM_BIN)" -Nu NONE -i NONE -es \
+	'+lua local version = _VERSION:sub(5); io.write(version, " ", jit and "luajit" or "lua" .. version)' \
+	'+qa!' </dev/null 2>/dev/null)
+VIM_LUA_VERSION = $(word 1,$(VIM_LUA_INFO))
+VIM_LUA_PKG = $(word 2,$(VIM_LUA_INFO))
 LUA_CFLAGS = $$($(PKG_CONFIG) --cflags "$(VIM_LUA_PKG)")
 LUA_LIBS = $$($(PKG_CONFIG) --libs "$(VIM_LUA_PKG)")
 
@@ -19,10 +22,9 @@ PLUGIN = $(BUILD)/vim/$(VIM_LUA_VERSION)/vimsync.so
 .PHONY: all check-lua test
 all: check-lua $(BUILD)/vimsync $(PLUGIN) $(BUILD)/src/document.o
 
-# Run a Lua command so this also catches a missing dynamic Lua library.
+# An empty result also catches a missing dynamic Lua library.
 check-lua:
-	@lua=$$("$(VIM_BIN)" -Nu NONE -i NONE -es '+lua io.write("ok")' '+qa!' </dev/null 2>/dev/null); \
-	if [ "$$lua" != ok ]; then \
+	@if [ -z "$(VIM_LUA_INFO)" ]; then \
 		printf '%s\n' 'VimSync requires Vim with Lua support (+lua). Check with vim --version.' >&2; \
 		exit 1; \
 	fi
