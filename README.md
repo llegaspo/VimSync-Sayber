@@ -34,6 +34,61 @@ sudo apt install build-essential vim-nox
 - Addresses use a numeric IP, not a host name: `127.0.0.1:/path` works, while
   `localhost:/path` is accepted by the launcher but fails to connect.
 
+### Running the demo on two laptops
+
+Both laptops need a clone built with `make`, as described above. Only the
+server laptop needs the shared file. Both laptops must be on the same network,
+and the protocol sends plain text, so use a network you trust.
+
+1. On the server laptop, find its LAN address. The first address printed is
+   usually the right one, for example `192.168.1.123`.
+
+   ```sh
+   hostname -I
+   ```
+
+2. On the server laptop, create a folder that holds only the group's files,
+   put the shared file in it, and print the file's absolute path.
+
+   ```sh
+   mkdir -p ~/course-share
+   printf 'hello\n' > ~/course-share/notes.txt
+   realpath ~/course-share/notes.txt
+   ```
+
+3. On the server laptop, start the server on its LAN address. It prints
+   `VimSync listening on 192.168.1.123 port 4545, serving ...` and keeps
+   running until Ctrl-C. Use `-b 0.0.0.0` to listen on every network the
+   laptop is connected to.
+
+   ```sh
+   ./build/vimsync-server -b 192.168.1.123 ~/course-share
+   ```
+
+4. If the server laptop runs the `ufw` firewall (`sudo ufw status` prints
+   `Status: active`), allow the port.
+
+   ```sh
+   sudo ufw allow 4545/tcp
+   ```
+
+5. On the client laptop, start Vim with the server's address and the absolute
+   path printed in step 2. The path is the file's location on the server
+   laptop, so write it out in full instead of using `~`. The server laptop can
+   join the same file from a second terminal with the same command.
+
+   ```sh
+   ./build/vimsync 192.168.1.123:/home/user/course-share/notes.txt
+   ```
+
+6. Type in either Vim. The other Vim shows the change within a moment, even
+   before Escape or `:w`. Use `:wq` to save and close the shared tab, and
+   Ctrl-C in the server's terminal to stop the server.
+
+The server uses TCP port 4545 by default. To use another port, start the
+server with `-p 5050` and add the port to the address, as in
+`192.168.1.123:5050:/home/user/course-share/notes.txt`.
+
 ### One EDIT and its SAVED reply, byte by byte
 
 Every message starts with a 12-byte header, followed by the text. These bytes
