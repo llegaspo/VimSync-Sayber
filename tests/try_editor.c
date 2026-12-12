@@ -16,6 +16,16 @@
   :TryEditorRead /tmp/current.txt   saves the buffer's text in a file
   :TryEditorReplace /tmp/new.txt   puts a file's text in the buffer
 
+  :TryEditorOpen 127.0.0.1:/tmp/notes.txt   opens the shared tab
+  :TryEditorMessage hello   prints "VimSync: hello"
+  :TryEditorStartTimer 20   starts a timer every 20 ms
+  :TryEditorTicks   shows how many times it ran
+  :TryEditorStopTimer   stops it; the tick count should stay the same
+
+  Wala pay real save/detach handlers, so this module adds stand-ins.
+  They only note which buffer called them. No file is saved.
+  The plugin will provide the real handlers in phase 2.
+
   Read check (run in a shell after building):
   (
     set -e
@@ -61,6 +71,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// The test timer's ID, or -1 when no timer is running.
+static int test_timer = -1;
+// How many times on_tick() ran since the timer started.
+static int timer_ticks = 0;
 
 // Lua calls this as TryEditor.loaded(buffer).
 static int try_loaded(lua_State *L) {
@@ -126,16 +141,82 @@ static int try_replace(lua_State *L) {
   return 0;
 }
 
-/*
-  Run an Ex command, like typing :command in Vim.
-  Wala pay editor_run_command() sa editor.c, so we use this for now.
- */
-static void run_command(lua_State *L, const char *command) {
-  lua_getglobal(L, "vim");        // stack: vim
-  lua_getfield(L, -1, "command"); // stack: vim, vim.command
-  lua_remove(L, -2);              // stack: vim.command
-  lua_pushstring(L, command);     // stack: vim.command, command
-  lua_call(L, 1, 0);              // stack: empty
+// Save the buffer number in TryEditor[field], so we can check it later.
+static void record_callback(lua_State *L, const char *field) {
+  int buffer = (int)luaL_checkinteger(L, 1);
+  lua_getglobal(L, "TryEditor"); // stack: buffer, TryEditor
+  lua_pushinteger(L, buffer);    // stack: buffer, TryEditor, buffer
+  lua_setfield(L, -2, field);    // TryEditor[field] = buffer
+  lua_pop(L, 1);                 // stack: buffer
+}
+
+// Stand-in for VimSync.save(buffer). :w in the shared tab calls it.
+static int test_save(lua_State *L) {
+  record_callback(L, "save_called_for");
+  editor_print(L, "Test save callback; no file was saved");
+  return 0;
+}
+
+// Stand-in for VimSync.detach(buffer). Unloading the buffer calls it.
+static int test_detach(lua_State *L) {
+  record_callback(L, "detach_called_for");
+  return 0;
+}
+
+// Lua calls this as TryEditor.open(address).
+static int try_open(lua_State *L) {
+  const char *address = luaL_checkstring(L, 1);
+  int buffer = editor_open_shared_tab(L, address);
+  lua_pushinteger(L, buffer);
+  return 1;
+}
+
+// Lua calls this as TryEditor.message(text).
+static int try_message(lua_State *L) {
+  const char *message = luaL_checkstring(L, 1);
+  editor_print(L, message);
+  return 0;
+}
+
+// Vim calls this every time the test timer runs.
+static int on_tick(lua_State *L) {
+  (void)L; // Vim passes the timer ID, but we only have one timer
+  timer_ticks++;
+  return 0;
+}
+
+// Lua calls this as TryEditor.start_timer(interval_ms).
+static int try_start_timer(lua_State *L) {
+  int interval_ms = (int)luaL_checkinteger(L, 1);
+  if (interval_ms <= 0) {
+    return luaL_error(L, "Timer interval must be positive");
+  }
+  // Only one test timer at a time, so stop the old one first.
+  if (test_timer >= 0) {
+    editor_stop_timer(L, test_timer);
+  }
+  timer_ticks = 0;
+  test_timer = editor_start_timer(L, interval_ms, on_tick);
+  if (test_timer < 0) {
+    return luaL_error(L, "Could not start the test timer");
+  }
+  lua_pushinteger(L, test_timer);
+  return 1;
+}
+
+// Lua calls this as TryEditor.stop_timer().
+static int try_stop_timer(lua_State *L) {
+  if (test_timer >= 0) {
+    editor_stop_timer(L, test_timer);
+    test_timer = -1;
+  }
+  return 0;
+}
+
+// Lua calls this as TryEditor.ticks().
+static int try_ticks(lua_State *L) {
+  lua_pushinteger(L, timer_ticks);
+  return 1;
 }
 
 // Vim runs this when it loads the module.
@@ -147,21 +228,54 @@ int luaopen_try_editor(lua_State *L) {
   lua_setfield(L, -2, "read"); // TryEditor.read = try_read
   lua_pushcfunction(L, try_replace);
   lua_setfield(L, -2, "replace"); // TryEditor.replace = try_replace
+  lua_pushcfunction(L, try_open);
+  lua_setfield(L, -2, "open"); // TryEditor.open = try_open
+  lua_pushcfunction(L, try_message);
+  lua_setfield(L, -2, "message"); // TryEditor.message = try_message
+  lua_pushcfunction(L, try_start_timer);
+  lua_setfield(L, -2, "start_timer"); // TryEditor.start_timer = try_start_timer
+  lua_pushcfunction(L, try_stop_timer);
+  lua_setfield(L, -2, "stop_timer"); // TryEditor.stop_timer = try_stop_timer
+  lua_pushcfunction(L, try_ticks);
+  lua_setfield(L, -2, "ticks"); // TryEditor.ticks = try_ticks
 
   // The command below finds the table by name, so make it a global too.
   lua_pushvalue(L, -1);
   lua_setglobal(L, "TryEditor");
 
+  // The shared tab's autocmds call these stand-ins.
+  lua_newtable(L);
+  lua_pushcfunction(L, test_save);
+  lua_setfield(L, -2, "save"); // VimSync.save = test_save
+  lua_pushcfunction(L, test_detach);
+  lua_setfield(L, -2, "detach"); // VimSync.detach = test_detach
+  lua_setglobal(L, "VimSync");
+
+  // autocmd fails with E216 if the group does not exist, so make it first.
+  editor_run_command(L, "augroup VimSyncEvents");
+  editor_run_command(L, "augroup END");
+
   // luaeval() puts its second argument in _A. Here that is the buffer number.
-  run_command(L, "command! TryEditorLoaded echo "
-                 "luaeval('TryEditor.loaded(_A)', bufnr('%'))");
+  editor_run_command(L, "command! TryEditorLoaded echo "
+                        "luaeval('TryEditor.loaded(_A)', bufnr('%'))");
   // vim.call("bufnr", "%") is the current buffer's number.
-  run_command(
+  editor_run_command(
       L, "command! -nargs=1 -complete=file TryEditorRead call "
          "luaeval('TryEditor.read(vim.call(\"bufnr\", \"%\"), _A)', <q-args>)");
-  run_command(
+  editor_run_command(
       L,
       "command! -nargs=1 -complete=file TryEditorReplace call "
       "luaeval('TryEditor.replace(vim.call(\"bufnr\", \"%\"), _A)', <q-args>)");
+  editor_run_command(L, "command! -nargs=1 TryEditorOpen echo "
+                        "luaeval('TryEditor.open(_A)', <q-args>)");
+  editor_run_command(L, "command! -nargs=1 TryEditorMessage call "
+                        "luaeval('TryEditor.message(_A)', <q-args>)");
+  editor_run_command(L,
+                     "command! -nargs=1 TryEditorStartTimer echo "
+                     "luaeval('TryEditor.start_timer(_A)', str2nr(<q-args>))");
+  editor_run_command(L,
+                     "command! TryEditorStopTimer lua TryEditor.stop_timer()");
+  editor_run_command(
+      L, "command! TryEditorTicks echo luaeval('TryEditor.ticks()')");
   return 1; // give the table back to Lua
 }
