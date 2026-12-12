@@ -33,6 +33,27 @@
     done
     printf 'PASS: all four files kept their exact bytes\n'
   )
+
+  Shorter-text check: a shorter text should leave no old lines below it.
+  (
+    set -e
+    module=/tmp/try_editor.so
+    replace_check_dir=$(mktemp -d /tmp/vimsync-replace.XXXXXX)
+    printf 'old one\nold two\nold three\n' > "$replace_check_dir/old"
+    printf 'short\n' > "$replace_check_dir/lf"
+    printf 'short\r\n' > "$replace_check_dir/crlf"
+    printf 'short' > "$replace_check_dir/no-eol"
+    printf 'one\r\nshort' > "$replace_check_dir/crlf-no-eol"
+    printf 'short\n\n' > "$replace_check_dir/blank-last-line"
+    for name in lf crlf no-eol crlf-no-eol blank-last-line; do
+      vim -Nu NONE -i NONE -n -es "$replace_check_dir/old" \
+        "+lua assert(package.loadlib('$module', 'luaopen_try_editor'))()" \
+        "+TryEditorReplace $replace_check_dir/$name" \
+        "+TryEditorRead $replace_check_dir/$name.out" '+qa!'
+      cmp "$replace_check_dir/$name" "$replace_check_dir/$name.out"
+    done
+    printf 'PASS: no old lines were left\n'
+  )
  */
 #include "editor.h"
 

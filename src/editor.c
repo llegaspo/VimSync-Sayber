@@ -107,6 +107,26 @@ static long list_length(lua_State *L, int list) {
   return pop_number(L);
 }
 
+// Count the buffer lines that push_lines() makes from the text.
+static int count_lines(const char *text) {
+  int count = 1; // even an empty text makes one empty line
+  for (size_t i = 0; text[i] != '\0'; i++) {
+    // A final newline ends the last line. It does not start a new one.
+    if (text[i] == '\n' && text[i + 1] != '\0') {
+      count++;
+    }
+  }
+  return count;
+}
+
+// getbufline() gives an empty List when the line does not exist.
+static bool buffer_has_line(lua_State *L, int buffer, int line) {
+  call_vim(L, "getbufline", "ii", buffer, line); // stack: list
+  long count = list_length(L, lua_gettop(L));
+  lua_pop(L, 1);
+  return count > 0;
+}
+
 int editor_buffer_is_loaded(lua_State *L, int buffer) {
   call_vim(L, "bufloaded", "i", buffer);
   return (int)pop_number(L);
@@ -191,8 +211,7 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   return text;
 }
 
-// Overwrite the lines with text. Sa karon old lines lang sa below a shorter
-// text stay.
+// Replace all the lines with text, and delete the old lines below it.
 void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
   if (!editor_buffer_is_loaded(L, buffer)) {
     luaL_error(L, "Buffer is not loaded");
@@ -209,6 +228,19 @@ void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
   if (pop_number(L) != 0) {
     luaL_error(L, "Could not replace the shared buffer");
     return;
+  }
+
+  /*
+    Delete ang sobra, the old lines below the new text.
+    deletebufline() fails when the first line is not there, so check first.
+   */
+  int line_count = count_lines(text);
+  if (buffer_has_line(L, buffer, line_count + 1)) {
+    call_vim(L, "deletebufline", "iis", buffer, line_count + 1, "$");
+    if (pop_number(L) != 0) {
+      luaL_error(L, "Could not remove the old lines");
+      return;
+    }
   }
 
   /*
