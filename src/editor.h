@@ -16,4 +16,7 @@ int editor_buffer_is_loaded(lua_State *L, int buffer);
  */
 char *editor_read_buffer(lua_State *L, int buffer, char *error);
 
+// Replace all buffer lines with text. Raises a Lua error on failure.
+void editor_replace_buffer(lua_State *L, int buffer, const char *text);
+
 #endif

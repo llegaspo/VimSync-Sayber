@@ -7,9 +7,53 @@
 #include <stdlib.h>
 #include <string.h>
 
-// i = int, s = string. One letter per argument.
-// Example: call_vim(L, "getbufvar", "is", buffer, "changedtick").
-// The result stays on the stack. Remove it after use.
+// Vim needs vim.list() before it can use a Lua table as a List.
+static void convert_table(lua_State *L, const char *kind) {
+  lua_getglobal(L, "vim");   // stack: table, vim
+  lua_getfield(L, -1, kind); // stack: table, vim, vim.list
+  lua_remove(L, -2);         // stack: table, vim.list
+  lua_insert(L, -2);         // stack: vim.list, table
+  lua_call(L, 1, 1);         // stack: the Vim List
+}
+
+// Split the text into lines. Leave out the "\n" or "\r\n" after each line.
+static void push_lines(lua_State *L, const char *text) {
+  lua_newtable(L);
+  int count = 0;
+  const char *line = text;
+  while (true) {
+    const char *newline = strchr(line, '\n');
+    size_t length;
+    if (newline != NULL) {
+      length = (size_t)(newline - line);
+    } else {
+      length = strlen(line);
+    }
+    if (newline != NULL && length > 0 && line[length - 1] == '\r') {
+      length--; // drop the '\r' of "\r\n"
+    }
+
+    lua_pushlstring(L, line, length);
+    count++;
+    lua_rawseti(L, -2, count); // table[count] = line
+
+    if (newline == NULL) {
+      break;
+    }
+    line = newline + 1;
+    if (*line == '\0') {
+      break; // a final newline does not add another buffer line
+    }
+  }
+  convert_table(L, "list");
+}
+
+/*
+  i = int, s = string, L = text split into a Vim List.
+  One letter per argument.
+  Example: call_vim(L, "getbufvar", "is", buffer, "changedtick").
+  The result stays on the stack. Remove it after use.
+ */
 static void call_vim(lua_State *L, const char *function, const char *types,
                      ...) {
   lua_getglobal(L, "vim");     // stack: vim
@@ -26,6 +70,8 @@ static void call_vim(lua_State *L, const char *function, const char *types,
       lua_pushinteger(L, va_arg(arguments, int));
     } else if (types[i] == 's') {
       lua_pushstring(L, va_arg(arguments, const char *));
+    } else if (types[i] == 'L') {
+      push_lines(L, va_arg(arguments, const char *));
     } else {
       va_end(arguments);
       luaL_error(L, "Unknown Vim argument type: %c", types[i]);
@@ -59,6 +105,26 @@ static long list_length(lua_State *L, int list) {
   lua_pushvalue(L, list);      // stack: list, vim.call, "len", list
   lua_call(L, 2, 1);           // stack: list, length
   return pop_number(L);
+}
+
+// Count the buffer lines that push_lines() makes from the text.
+static int count_lines(const char *text) {
+  int count = 1; // even an empty text makes one empty line
+  for (size_t i = 0; text[i] != '\0'; i++) {
+    // A final newline ends the last line. It does not start a new one.
+    if (text[i] == '\n' && text[i + 1] != '\0') {
+      count++;
+    }
+  }
+  return count;
+}
+
+// getbufline() gives an empty List when the line does not exist.
+static bool buffer_has_line(lua_State *L, int buffer, int line) {
+  call_vim(L, "getbufline", "ii", buffer, line); // stack: list
+  long count = list_length(L, lua_gettop(L));
+  lua_pop(L, 1);
+  return count > 0;
 }
 
 int editor_buffer_is_loaded(lua_State *L, int buffer) {
@@ -95,7 +161,7 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   int list = lua_gettop(L); // where the list is on the stack
   long line_count = list_length(L, list);
 
-  // The text is never bigger than MAX_TEXT_SIZE, so make room once (+1 for '\0').
+  // The text fits in MAX_TEXT_SIZE, so make room once (+1 for '\0').
   char *text = malloc(MAX_TEXT_SIZE + 1);
   if (text == NULL) {
     lua_pop(L, 1);
@@ -143,4 +209,55 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   lua_pop(L, 1);
   text[used] = '\0';
   return text;
+}
+
+// Replace all the lines with text, and delete the old lines below it.
+void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
+  if (!editor_buffer_is_loaded(L, buffer)) {
+    luaL_error(L, "Buffer is not loaded");
+    return;
+  }
+  size_t length = strlen(text);
+  if (!is_valid_text(text, length)) {
+    luaL_error(L, "Replacement exceeds 256 KiB or contains unsupported text");
+    return;
+  }
+
+  // Send all new lines in one call so Vim applies them together.
+  call_vim(L, "setbufline", "iiL", buffer, 1, text);
+  if (pop_number(L) != 0) {
+    luaL_error(L, "Could not replace the shared buffer");
+    return;
+  }
+
+  /*
+    Delete ang sobra, the old lines below the new text.
+    deletebufline() fails when the first line is not there, so check first.
+   */
+  int line_count = count_lines(text);
+  if (buffer_has_line(L, buffer, line_count + 1)) {
+    call_vim(L, "deletebufline", "iis", buffer, line_count + 1, "$");
+    if (pop_number(L) != 0) {
+      luaL_error(L, "Could not remove the old lines");
+      return;
+    }
+  }
+
+  /*
+    Match these options so reading back gives the new text's bytes.
+    Empty text has no line endings, so keep the buffer's own settings.
+   */
+  if (length > 0) {
+    int ends_with_newline = text[length - 1] == '\n';
+    call_vim(L, "setbufvar", "isi", buffer, "&endofline", ends_with_newline);
+    lua_pop(L, 1);
+    const char *format = "unix";
+    if (strstr(text, "\r\n") != NULL) {
+      format = "dos";
+    }
+    call_vim(L, "setbufvar", "iss", buffer, "&fileformat", format);
+    lua_pop(L, 1);
+  }
+  call_vim(L, "setbufvar", "isi", buffer, "&modified", 0);
+  lua_pop(L, 1);
 }
