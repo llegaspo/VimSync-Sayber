@@ -7,6 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "network.h"
+
 // Local text, pending edit, and last server snapshot.
 static struct sync_session {
     char *local_text;
@@ -14,27 +16,6 @@ static struct sync_session {
     char *server_text;
     bool dirty;
 } session;
-
-static int write_draft_text(int fd, const char *text)
-{
-    size_t remaining = strlen(text);
-    while (remaining > 0) {
-        ssize_t written = write(fd, text, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (written == 0) {
-            errno = EIO;
-            return -1;
-        }
-        text += written;
-        remaining -= (size_t)written;
-    }
-    return 0;
-}
 
 static int save_draft(const char *text, char path[PATH_MAX])
 {
@@ -54,8 +35,8 @@ static int save_draft(const char *text, char path[PATH_MAX])
     }
 
     int error = 0;
-    if (write_draft_text(fd, text) < 0 || fsync(fd) < 0) {
-        error = errno;
+    if (write_all(fd, text, strlen(text)) < 0 || fsync(fd) < 0) {
+        error = errno != 0 ? errno : EIO;
     }
     if (close(fd) < 0 && error == 0) {
         error = errno;
