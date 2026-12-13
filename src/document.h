@@ -5,14 +5,16 @@
 #include <limits.h>
 #include <stdint.h>
 
-#define DOCUMENT_MAX_TEXT_SIZE (256 * 1024)
-#define DOCUMENT_MAX_PATH_LENGTH 4095
-#define DOCUMENT_ERROR_SIZE 256
+#include "protocol.h"
+
+#define DOCUMENT_MAX_TEXT_SIZE MAX_TEXT_SIZE
+#define DOCUMENT_MAX_PATH_LENGTH MAX_PATH_LENGTH
+#define DOCUMENT_ERROR_SIZE ERROR_SIZE
 
 struct document {
     int dir_fd;
     char name[NAME_MAX + 1];
-    char path[DOCUMENT_MAX_PATH_LENGTH + 1];
+    char path[MAX_PATH_LENGTH + 1];
     char *text;
     uint32_t revision;
     unsigned users;

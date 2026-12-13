@@ -1,5 +1,6 @@
 // Opens shared files and saves changes.
 #include "document.h"
+#include "network.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -11,7 +12,7 @@
 
 static int system_error(char *error, const char *operation)
 {
-    snprintf(error, DOCUMENT_ERROR_SIZE, "%s: %s", operation, strerror(errno));
+    snprintf(error, ERROR_SIZE, "%s: %s", operation, strerror(errno));
     return -1;
 }
 
@@ -29,9 +30,10 @@ static char *read_file(int dir_fd, const char *name, struct stat *info, char *er
         return NULL;
     }
     if (!S_ISREG(info->st_mode) || info->st_nlink != 1 || info->st_size < 0 ||
-        info->st_size > DOCUMENT_MAX_TEXT_SIZE) {
-        snprintf(error, DOCUMENT_ERROR_SIZE,
-                 "Choose a singly linked regular file of at most 256 KiB");
+        info->st_size > MAX_TEXT_SIZE) {
+        snprintf(error, ERROR_SIZE,
+                 "Choose a singly linked regular file of at most %d KiB",
+                 MAX_TEXT_SIZE / 1024);
         close(fd);
         return NULL;
     }
@@ -68,7 +70,12 @@ static char *read_file(int dir_fd, const char *name, struct stat *info, char *er
         return NULL;
     }
     if (used != file_size) {
-        snprintf(error, DOCUMENT_ERROR_SIZE, "File size changed while reading");
+        snprintf(error, ERROR_SIZE, "File size changed while reading");
+        free(text);
+        return NULL;
+    }
+    if (!is_valid_text(text, used)) {
+        snprintf(error, ERROR_SIZE, "Use UTF-8 text with LF or CRLF line endings");
         free(text);
         return NULL;
     }
@@ -106,15 +113,15 @@ int document_open(struct document *doc, int root_fd, const char *root_path,
         root_length = 0;
     }
     size_t path_length = strlen(path);
-    if (root_path[0] != '/' || path_length > DOCUMENT_MAX_PATH_LENGTH ||
+    if (root_path[0] != '/' || path_length > MAX_PATH_LENGTH ||
         path_length <= root_length ||
         strncmp(path, root_path, root_length) != 0 || path[root_length] != '/') {
-        snprintf(error, DOCUMENT_ERROR_SIZE,
+        snprintf(error, ERROR_SIZE,
                  "Choose an absolute file path inside the shared folder");
         return -1;
     }
 
-    char relative[DOCUMENT_MAX_PATH_LENGTH + 1];
+    char relative[MAX_PATH_LENGTH + 1];
     strcpy(relative, path + root_length + 1);
 
     // Keep the server's folder open when this document closes.
@@ -129,7 +136,7 @@ int document_open(struct document *doc, int root_fd, const char *root_path,
             *slash = '\0';
         }
         if (!valid_component(name)) {
-            snprintf(error, DOCUMENT_ERROR_SIZE, "Invalid or reserved path component");
+            snprintf(error, ERROR_SIZE, "Invalid or reserved path component");
             close(dir_fd);
             return -1;
         }
@@ -162,27 +169,6 @@ int document_open(struct document *doc, int root_fd, const char *root_path,
     return 0;
 }
 
-static int write_text(int fd, const char *text)
-{
-    size_t length = strlen(text);
-    size_t used = 0;
-    while (used < length) {
-        ssize_t count = write(fd, text + used, length - used);
-        if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (count == 0) {
-            errno = EIO;
-            return -1;
-        }
-        used += (size_t)count;
-    }
-    return 0;
-}
-
 static int write_new_file(int dir_fd, const char *prefix, const char *text, mode_t mode,
                            char *name, size_t name_size)
 {
@@ -202,7 +188,7 @@ static int write_new_file(int dir_fd, const char *prefix, const char *text, mode
     }
 
     int saved_error = 0;
-    if (write_text(fd, text) < 0 || fchmod(fd, mode) < 0 || fsync(fd) < 0) {
+    if (write_all(fd, text, strlen(text)) < 0 || fchmod(fd, mode) < 0 || fsync(fd) < 0) {
         saved_error = errno;
     }
     if (close(fd) < 0 && saved_error == 0) {
@@ -282,8 +268,9 @@ int document_apply_edit(struct document *doc, const char *new_text,
                         uint32_t base_revision, char *error)
 {
     error[0] = '\0';
-    if (strlen(new_text) > DOCUMENT_MAX_TEXT_SIZE) {
-        snprintf(error, DOCUMENT_ERROR_SIZE, "Text exceeds 256 KiB");
+    size_t length = strlen(new_text);
+    if (length > MAX_TEXT_SIZE || !is_valid_text(new_text, length)) {
+        snprintf(error, ERROR_SIZE, "Use supported text of at most %d KiB", MAX_TEXT_SIZE / 1024);
         return -1;
     }
     struct stat info;
@@ -294,18 +281,18 @@ int document_apply_edit(struct document *doc, const char *new_text,
     int matches = strcmp(on_disk, doc->text) == 0;
     free(on_disk);
     if (!matches) {
-        snprintf(error, DOCUMENT_ERROR_SIZE, "File changed outside VimSync; reopen it");
+        snprintf(error, ERROR_SIZE, "File changed outside VimSync; reopen it");
         return -1;
     }
     if (strcmp(new_text, doc->text) == 0) {
         return 0;
     }
     if ((info.st_mode & 0222) == 0 || faccessat(doc->dir_fd, doc->name, W_OK, 0) < 0) {
-        snprintf(error, DOCUMENT_ERROR_SIZE, "File is read-only");
+        snprintf(error, ERROR_SIZE, "File is read-only");
         return -1;
     }
     if (doc->revision == UINT32_MAX) {
-        snprintf(error, DOCUMENT_ERROR_SIZE, "Revision limit reached; reopen the document");
+        snprintf(error, ERROR_SIZE, "Revision limit reached; reopen the document");
         return -1;
     }
 
