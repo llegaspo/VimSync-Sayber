@@ -4,16 +4,17 @@
 #include <lauxlib.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Vim needs vim.list() before it can use a Lua table as a List.
+// Vim needs vim.list() or vim.dict() before it can use a Lua table.
 static void convert_table(lua_State *L, const char *kind) {
   lua_getglobal(L, "vim");   // stack: table, vim
-  lua_getfield(L, -1, kind); // stack: table, vim, vim.list
-  lua_remove(L, -2);         // stack: table, vim.list
-  lua_insert(L, -2);         // stack: vim.list, table
-  lua_call(L, 1, 1);         // stack: the Vim List
+  lua_getfield(L, -1, kind); // stack: table, vim, converter
+  lua_remove(L, -2);         // stack: table, converter
+  lua_insert(L, -2);         // stack: converter, table
+  lua_call(L, 1, 1);         // stack: the Vim List or Dict
 }
 
 // Split the text into lines. Leave out the "\n" or "\r\n" after each line.
@@ -48,6 +49,14 @@ static void push_lines(lua_State *L, const char *text) {
   convert_table(L, "list");
 }
 
+// Push vim.call and the function name before adding arguments.
+static void push_vim_call(lua_State *L, const char *function) {
+  lua_getglobal(L, "vim");     // stack: vim
+  lua_getfield(L, -1, "call"); // stack: vim, vim.call
+  lua_remove(L, -2);           // stack: vim.call
+  lua_pushstring(L, function); // stack: vim.call, name
+}
+
 /*
   i = int, s = string, L = text split into a Vim List.
   One letter per argument.
@@ -56,10 +65,7 @@ static void push_lines(lua_State *L, const char *text) {
  */
 static void call_vim(lua_State *L, const char *function, const char *types,
                      ...) {
-  lua_getglobal(L, "vim");     // stack: vim
-  lua_getfield(L, -1, "call"); // stack: vim, vim.call
-  lua_remove(L, -2);           // stack: vim.call
-  lua_pushstring(L, function); // stack: vim.call, name
+  push_vim_call(L, function); // stack: vim.call, name
 
   // Count the function name as an argument too.
   int argument_count = 1;
@@ -125,6 +131,83 @@ static bool buffer_has_line(lua_State *L, int buffer, int line) {
   long count = list_length(L, lua_gettop(L));
   lua_pop(L, 1);
   return count > 0;
+}
+
+// Run an Ex command, like typing :command in Vim.
+void editor_run_command(lua_State *L, const char *command) {
+  lua_getglobal(L, "vim");        // stack: vim
+  lua_getfield(L, -1, "command"); // stack: vim, vim.command
+  lua_remove(L, -2);              // stack: vim.command
+  lua_pushstring(L, command);     // stack: vim.command, command
+  lua_call(L, 1, 0);              // stack: empty
+}
+
+// Show a message in Vim, like "VimSync: Connected".
+void editor_print(lua_State *L, const char *message) {
+  lua_getglobal(L, "print");                  // stack: print
+  lua_pushfstring(L, "VimSync: %s", message); // stack: print, text
+  lua_call(L, 1, 0);                          // stack: empty
+}
+
+/*
+  Open a new tab for the shared file and return its buffer number.
+  :w in the tab runs VimSync.save(). Unloading it runs VimSync.detach().
+ */
+int editor_open_shared_tab(lua_State *L, const char *address) {
+  // The shared text is UTF-8, so Vim has to use UTF-8 too.
+  call_vim(L, "eval", "s", "&encoding");
+  const char *encoding = lua_tostring(L, -1);
+  bool is_utf8 = encoding != NULL && strcmp(encoding, "utf-8") == 0;
+  lua_pop(L, 1);
+  if (!is_utf8) {
+    return luaL_error(L, "Set the editor encoding to utf-8 before connecting");
+  }
+  // Leave room for the IP and port before the path.
+  if (strlen(address) > MAX_PATH_LENGTH + 64) {
+    return luaL_error(L, "Shared address is too long");
+  }
+
+  /*
+    noautocmd: the user's autocommands do not run for the new tab.
+    keepalt: the user's alternate file (#) stays the same.
+   */
+  editor_run_command(L, "noautocmd keepalt tabnew");
+  call_vim(L, "bufnr", "s", "%");
+  int buffer = (int)pop_number(L);
+
+  /*
+    acwrite: :w calls the plugin instead of writing a local file.
+    bufhidden=hide: the buffer stays loaded while its tab is hidden.
+    The other three: no swap file, no modelines, no added final newline.
+   */
+  editor_run_command(L, "setlocal buftype=acwrite bufhidden=hide noswapfile "
+                        "nomodeline nofixendofline");
+
+  // The buffer number keeps the name unique, even for the same address.
+  char name[MAX_PATH_LENGTH + 128];
+  snprintf(name, sizeof(name), "vimsync://%d/%s", buffer, address);
+
+  // fnameescape() puts a \ before spaces, so the name can at most double.
+  call_vim(L, "fnameescape", "s", name); // stack: escaped name
+  const char *escaped = lua_tostring(L, -1);
+  char command[2 * sizeof(name) + 64];
+  snprintf(command, sizeof(command), "silent noautocmd keepalt file %s",
+           escaped);
+  lua_pop(L, 1); // done with escaped, so Lua can free it now
+
+  // :file gives the buffer its name. silent hides the message about it.
+  editor_run_command(L, command);
+
+  // Both autocmds go in the VimSyncEvents group, which the plugin makes.
+  snprintf(command, sizeof(command),
+           "autocmd VimSyncEvents BufWriteCmd <buffer=%d> lua VimSync.save(%d)",
+           buffer, buffer);
+  editor_run_command(L, command);
+  snprintf(command, sizeof(command),
+           "autocmd VimSyncEvents BufUnload <buffer=%d> lua VimSync.detach(%d)",
+           buffer, buffer);
+  editor_run_command(L, command);
+  return buffer;
 }
 
 int editor_buffer_is_loaded(lua_State *L, int buffer) {
@@ -260,4 +343,27 @@ void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
   }
   call_vim(L, "setbufvar", "isi", buffer, "&modified", 0);
   lua_pop(L, 1);
+}
+
+// Call callback every interval_ms until editor_stop_timer() stops it.
+int editor_start_timer(lua_State *L, int interval_ms, lua_CFunction callback) {
+  /*
+    call_vim() cannot pass a callback or Dict, so push these by hand.
+    Vim can call a Lua function, so the C function works as the callback.
+   */
+  push_vim_call(L, "timer_start"); // stack: vim.call, name
+  lua_pushinteger(L, interval_ms); // stack: vim.call, name, interval
+  lua_pushcfunction(L, callback);  // stack: ..., interval, callback
+  lua_newtable(L);                 // stack: ..., callback, options
+  lua_pushinteger(L, -1);          // stack: ..., callback, options, -1
+  lua_setfield(L, -2, "repeat");   // options.repeat = -1, until stopped
+  convert_table(L, "dict");        // stack: ..., callback, Vim Dict
+  lua_call(L, 4, 1);               // stack: timer ID
+  return (int)pop_number(L);
+}
+
+// Stop a timer that editor_start_timer() started.
+void editor_stop_timer(lua_State *L, int timer) {
+  call_vim(L, "timer_stop", "i", timer);
+  lua_pop(L, 1); // timer_stop() gives back nothing we need
 }
