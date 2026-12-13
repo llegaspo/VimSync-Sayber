@@ -9,17 +9,160 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+
+#include "network.h"
+#include "protocol.h"
 
 #define TIMEOUT_MS 3000
 
-static int64_t now_ms(void)
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+static void test_addresses(void)
 {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    struct address address;
+    CHECK(parse_address("127.0.0.1:/notes.txt", &address) == 0);
+    CHECK(strcmp(address.host, "127.0.0.1") == 0);
+    CHECK(strcmp(address.port, DEFAULT_PORT) == 0);
+    CHECK(strcmp(address.path, "/notes.txt") == 0);
+
+    CHECK(parse_address("127.0.0.1:5050:/notes.txt", &address) == 0);
+    CHECK(strcmp(address.port, "5050") == 0);
+    CHECK(parse_address("[::1]:2345:/two words", &address) == 0);
+    CHECK(strcmp(address.host, "::1") == 0);
+    CHECK(strcmp(address.port, "2345") == 0);
+    CHECK(strcmp(address.path, "/two words") == 0);
+
+    CHECK(parse_address("127.0.0.1:65536:/notes.txt", &address) < 0);
+    CHECK(parse_address("[::1:2345:/notes.txt", &address) < 0);
+    CHECK(parse_address("127.0.0.1:notes.txt", &address) < 0);
+}
+
+static void test_text_validation(void)
+{
+    CHECK(is_valid_text("\xc3\xa9\r\n", 4));
+    CHECK(is_valid_text("", 0));
+    CHECK(!is_valid_text("\xc0\x80", 2));
+    CHECK(!is_valid_text("\xed\xa0\x80", 3));
+    CHECK(!is_valid_text("a\0b", 3));
+    CHECK(!is_valid_text("a\nb\r\n", 5));
+}
+
+static void expect_wire_message(struct connection *conn, enum message_type type,
+                                uint32_t revision, const char *text)
+{
+    struct message message;
+    CHECK(next_message(conn, &message) == 1);
+    CHECK(message.type == type);
+    CHECK(message.revision == revision);
+    CHECK(message.length == strlen(text));
+    CHECK(strcmp(message.text, text) == 0);
+    free(message.text);
+}
+
+static void test_wire_framing(void)
+{
+    const unsigned char edit[] = {
+        0x56, 0x53, 0x01, 0x02, 0, 0, 0, 3, 1, 2, 3, 4, 'a', 'b', 'c',
+    };
+    const unsigned char saved[] = {
+        0x56, 0x53, 0x01, 0x04, 0, 0, 0, 2, 0, 0, 0, 9, 'o', 'k',
+    };
+    struct connection conn = {0};
+    CHECK(queue_message(&conn, MSG_EDIT, 0x01020304, "abc") == 0);
+    CHECK(conn.outgoing.length == sizeof(edit));
+    CHECK(memcmp(conn.outgoing.data, edit, sizeof(edit)) == 0);
+
+    // A partial frame stays queued until its last byte arrives.
+    struct message incomplete;
+    for (size_t i = 0; i < sizeof(edit); i++) {
+        CHECK(queue_append(&conn.incoming, edit + i, 1) == 0);
+        if (i + 1 < sizeof(edit)) {
+            CHECK(next_message(&conn, &incomplete) == 0);
+        }
+    }
+    expect_wire_message(&conn, MSG_EDIT, 0x01020304, "abc");
+    CHECK(conn.incoming.length == 0);
+
+    // One TCP read can contain two frames.
+    CHECK(queue_append(&conn.incoming, edit, sizeof(edit)) == 0);
+    CHECK(queue_append(&conn.incoming, saved, sizeof(saved)) == 0);
+    expect_wire_message(&conn, MSG_EDIT, 0x01020304, "abc");
+    expect_wire_message(&conn, MSG_SAVED, 9, "ok");
+    CHECK(conn.incoming.length == 0);
+
+    // Reject a claimed 256 KiB + 1 payload as soon as its header arrives.
+    const unsigned char oversized[] = {
+        0x56, 0x53, 0x01, 0x02, 0, 4, 0, 1, 0, 0, 0, 0,
+    };
+    CHECK(queue_append(&conn.incoming, oversized, sizeof(oversized)) == 0);
+    CHECK(next_message(&conn, &incomplete) < 0);
+    connection_free(&conn);
+}
+
+static void wait_for_socket(int fd, short events, int64_t deadline)
+{
+    struct pollfd ready = {.fd = fd, .events = events};
+    int result;
+    do {
+        int64_t remaining = deadline - current_time_ms();
+        CHECK(remaining > 0);
+        result = poll(&ready, 1, (int)remaining);
+    } while (result < 0 && errno == EINTR);
+    CHECK(result == 1);
+    CHECK((ready.revents & events) != 0);
+}
+
+static void test_loopback(void)
+{
+    unsigned port;
+    int listener = listen_for_clients("127.0.0.1", "0", &port);
+    if (listener < 0) {
+        perror("listen on 127.0.0.1");
+        exit(EXIT_FAILURE);
+    }
+    CHECK(port > 0 && port <= 65535);
+    char port_text[6];
+    snprintf(port_text, sizeof(port_text), "%u", port);
+
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
+    int client = connect_to_server("127.0.0.1", port_text);
+    CHECK(client >= 0);
+    wait_for_socket(client, POLLOUT, deadline);
+    CHECK(finish_connecting(client) == 0);
+
+    wait_for_socket(listener, POLLIN, deadline);
+    int peer = accept(listener, NULL, NULL);
+    CHECK(peer >= 0);
+    CHECK(set_nonblocking(peer) == 0);
+
+    struct connection sender = {0};
+    struct connection receiver = {0};
+    const char text[] = "loopback\n";
+    CHECK(queue_message(&sender, MSG_EDIT, 7, text) == 0);
+    while (sender.outgoing.length > 0) {
+        wait_for_socket(client, POLLOUT, deadline);
+        CHECK(send_bytes(&sender, client) == 0);
+    }
+    while (receiver.incoming.length < HEADER_SIZE + sizeof(text) - 1) {
+        wait_for_socket(peer, POLLIN, deadline);
+        CHECK(receive_bytes(&receiver, peer) == 0);
+    }
+    expect_wire_message(&receiver, MSG_EDIT, 7, text);
+    CHECK(receiver.incoming.length == 0);
+
+    connection_free(&sender);
+    connection_free(&receiver);
+    close(peer);
+    close(client);
+    close(listener);
 }
 
 static pid_t start_vim(const char *vim, const char *home, const char *probe,
@@ -63,8 +206,8 @@ static void drain_vim_output(struct pollfd *output)
 static int wait_for_vim(pid_t child, int terminal)
 {
     struct pollfd output = {.fd = terminal, .events = POLLIN};
-    int64_t deadline = now_ms() + TIMEOUT_MS;
-    while (now_ms() < deadline) {
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
+    while (current_time_ms() < deadline) {
         int status;
         pid_t done = waitpid(child, &status, WNOHANG);
         if (done == child) {
@@ -95,27 +238,18 @@ static int wait_for_vim(pid_t child, int terminal)
 
 static int type_keys(int terminal, const char *keys)
 {
-    size_t left = strlen(keys);
-    while (left > 0) {
-        ssize_t count = write(terminal, keys, left);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count <= 0) {
-            perror("write Vim keys");
-            return 1;
-        }
-        keys += count;
-        left -= (size_t)count;
+    if (write_all(terminal, keys, strlen(keys)) == 0) {
+        return 0;
     }
-    return 0;
+    perror("write Vim keys");
+    return 1;
 }
 
 static int wait_for_probe(int terminal, const char *probe)
 {
     const char expected[] = "hello from VimSync";
     struct pollfd output = {.fd = terminal, .events = POLLIN};
-    int64_t deadline = now_ms() + TIMEOUT_MS;
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
 
     for (;;) {
         FILE *file = fopen(probe, "rb");
@@ -138,7 +272,7 @@ static int wait_for_probe(int terminal, const char *probe)
                     expected);
             return 1;
         }
-        if (now_ms() >= deadline) {
+        if (current_time_ms() >= deadline) {
             fprintf(stderr, "Vim probe did not contain \"%s\" within %d ms.\n",
                     expected, TIMEOUT_MS);
             return 1;
@@ -181,6 +315,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s vim\n", argv[0]);
         return 1;
     }
+
+    test_addresses();
+    test_text_validation();
+    test_wire_framing();
+    test_loopback();
+    puts("PASS wire bytes, stream framing, address parsing, UTF-8, and loopback TCP");
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
