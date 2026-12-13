@@ -34,6 +34,137 @@ sudo apt install build-essential vim-nox
 - Addresses use a numeric IP, not a host name: `127.0.0.1:/path` works, while
   `localhost:/path` is accepted by the launcher but fails to connect.
 
+### Running the demo on two laptops
+
+Both laptops need a clone built with `make`, as described above. Only the
+server laptop needs the shared file. Both laptops must be on the same network,
+and the protocol sends plain text, so use a network you trust.
+
+1. On the server laptop, find its LAN address. The first address printed is
+   usually the right one, for example `192.168.1.123`.
+
+   ```sh
+   hostname -I
+   ```
+
+2. On the server laptop, create a folder that holds only the group's files,
+   put the shared file in it, and print the file's absolute path. The file
+   starts with the three lines that the demo script below uses.
+
+   ```sh
+   mkdir -p ~/course-share
+   printf 'one\ntwo\nthree\n' > ~/course-share/notes.txt
+   realpath ~/course-share/notes.txt
+   ```
+
+3. On the server laptop, start the server on its LAN address. It prints
+   `VimSync listening on 192.168.1.123 port 4545, serving ...` and keeps
+   running until Ctrl-C. Use `-b 0.0.0.0` to listen on every network the
+   laptop is connected to.
+
+   ```sh
+   ./build/vimsync-server -b 192.168.1.123 ~/course-share
+   ```
+
+4. If the server laptop runs the `ufw` firewall (`sudo ufw status` prints
+   `Status: active`), allow the port.
+
+   ```sh
+   sudo ufw allow 4545/tcp
+   ```
+
+5. On the client laptop, start Vim with the server's address and the absolute
+   path printed in step 2. The path is the file's location on the server
+   laptop, so write it out in full instead of using `~`. The server laptop can
+   join the same file from a second terminal with the same command.
+
+   ```sh
+   ./build/vimsync 192.168.1.123:/home/user/course-share/notes.txt
+   ```
+
+6. Type in either Vim. The other Vim shows the change within a moment, even
+   before Escape or `:w`. Use `:wq` to save and close the shared tab, and
+   Ctrl-C in the server's terminal to stop the server.
+
+The server uses TCP port 4545 by default. To use another port, start the
+server with `-p 5050` and add the port to the address, as in
+`192.168.1.123:5050:/home/user/course-share/notes.txt`.
+
+### Classroom demo script
+
+The demo takes about five minutes. It uses the server laptop and two Vims,
+called A and B, started as in steps 3 to 5 above. A can run in a second
+terminal on the server laptop. Both Vims open the same `notes.txt` from step
+2, which starts with the lines `one`, `two` and `three`. Before the class,
+run the whole script once and create the file again afterwards, so the demo
+starts from the same three lines.
+
+1. **Live updates.** In A, press `i` and type `Hello ` at the start of line 1.
+   Do not press Escape yet. B shows `Hello one` while A is still in Insert
+   mode. Press Escape in A.
+2. **Both directions.** In B, press `o` and type a new line, then press
+   Escape. The line appears in A.
+3. **One conflict on purpose.** In the server's terminal, press Ctrl-Z to
+   pause the server. Within the next ten seconds, add ` from A` to line 2 in
+   A and ` from B` to line 3 in B, and press Escape in both. Then type `fg`
+   and press Enter in the server's terminal. Both edits were based on the same
+   revision, so the one the server reads second replaces the whole file, and
+   the other change leaves the shared text. Keep the pause under ten seconds,
+   because each Vim waits at most that long for the server to answer an edit
+   before it disconnects.
+4. **Nothing is lost.** The Vim whose change stayed in the file prints
+   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, because the other
+   change reached it before its own edit was saved. The other Vim's change is
+   in a conflict copy on the server laptop.
+
+   ```sh
+   ls ~/course-share/.vimsync-history/notes.txt/
+   cat ~/course-share/.vimsync-history/notes.txt/conflict-*
+   ```
+
+5. **Status.** Run `:VimSyncStatus` in each Vim. It prints the address, the
+   current revision and whether the last edit is saved, for example
+   `192.168.1.123:/home/user/course-share/notes.txt | revision 5 | synced`.
+   Both Vims show the same revision. The Vim from step 4 also ends the line
+   with `| recovery /tmp/vimsync-draft-...`.
+6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab.
+   Vim stays open with an empty tab, so run `:qa` to exit it. Press Ctrl-C in
+   the server's terminal to stop the server, and run
+   `cat ~/course-share/notes.txt` to show the final text.
+
+### Troubleshooting the LAN demo
+
+These are the messages we saw while testing the steps above, what caused each
+one, and how to fix it. Vim prints its messages at the bottom of the screen.
+
+- `VimSync: Disconnected: Connection: Connection refused` in Vim. Nothing is
+  listening on that address and port. The usual cause is a server started
+  without `-b`, which listens only on `127.0.0.1` and prints
+  `VimSync listening on 127.0.0.1 port 4545`. Restart it with `-b` and the
+  server laptop's LAN address, or `-b 0.0.0.0`. Also check that the address
+  and port typed in Vim match the ones the server printed.
+- `VimSync: Disconnected: Timed out waiting for the server` in Vim, about five
+  seconds after starting. The address is reachable, but nothing answers. A
+  firewall on the server laptop is dropping the connection; allow the port as
+  in step 4.
+- `VimSync: Disconnected: Open file: No such file or directory` in Vim. The
+  folder is right but the file name is not. Copy the path printed by
+  `realpath` in step 2.
+- `VimSync: Disconnected: Use an absolute server file path inside the shared
+  directory` in Vim. The path is outside the folder given to the server.
+  Shared files must be inside that folder.
+- `vimsync: "...:~/notes.txt" is not a valid address.` from the launcher. The
+  path must start with `/`. Write the full path from step 2 instead of `~`.
+- `TCP listener: Address already in use` from the server. Another server is
+  already using the port, often one left running in another terminal. Stop it
+  with Ctrl-C, or start the new one with another port such as `-p 5050`.
+- `TCP listener: Cannot assign requested address` from the server. The
+  address after `-b` does not belong to this laptop. Run `hostname -I` again,
+  because the LAN address can change after reconnecting to Wi-Fi.
+- `Lock shared directory: Resource temporarily unavailable` from the server.
+  Another server is already serving the same folder. Use that server, or stop
+  it first.
+
 ### One EDIT and its SAVED reply, byte by byte
 
 Every message starts with a 12-byte header, followed by the text. These bytes
