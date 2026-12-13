@@ -29,6 +29,8 @@ static struct sync_session {
     bool dirty;
 } session = {.fd = -1, .timer = -1};
 
+static int save_draft(const char *text, char path[PATH_MAX]);
+
 static void push_vim_function(lua_State *L, const char *name)
 {
     lua_getglobal(L, "vim");
@@ -61,6 +63,10 @@ static void refresh_local_text(lua_State *L)
         char *text = editor_read_buffer(L, session.buffer, error);
         if (text == NULL) {
             luaL_error(L, "%s", error);
+            return;
+        }
+        if (session.local_text != NULL && strcmp(text, session.local_text) == 0) {
+            free(text);
             return;
         }
 
@@ -118,6 +124,39 @@ static void mark_buffer_saved(lua_State *L)
     lua_call(L, 4, 0);
 }
 
+static void show_server_text(lua_State *L, const char *text)
+{
+    if (session.local_text == NULL || strcmp(session.local_text, text) != 0) {
+        editor_replace_buffer(L, session.buffer, text);
+        char *local = strdup(text);
+        if (local == NULL) {
+            luaL_error(L, "Could not copy the server snapshot");
+            return;
+        }
+        free(session.local_text);
+        session.local_text = local;
+    } else {
+        mark_buffer_saved(L);
+    }
+    session.dirty = false;
+}
+
+static void draft_replaced_text(lua_State *L, const char *text)
+{
+    if ((session.dirty || session.sent_text != NULL) &&
+        strcmp(session.local_text, text) != 0 &&
+        strcmp(session.local_text, session.server_text) != 0) {
+        char path[PATH_MAX];
+        if (save_draft(session.local_text, path) < 0) {
+            luaL_error(L, "Could not save a recovery draft: %s", strerror(errno));
+            return;
+        }
+        lua_getglobal(L, "print");
+        lua_pushfstring(L, "VimSync recovery draft: %s", path);
+        lua_call(L, 1, 0);
+    }
+}
+
 static void handle_server_reply(lua_State *L, struct message *message)
 {
     if (message->type == MSG_FAILURE) {
@@ -137,36 +176,23 @@ static void handle_server_reply(lua_State *L, struct message *message)
             return;
         }
         if (!session.dirty) {
-            mark_buffer_saved(L);
+            show_server_text(L, message->text);
         }
         free(session.sent_text);
         session.sent_text = NULL;
     } else {
         if (session.buffer == 0) {
             open_shared_buffer(L);
+        } else {
+            draft_replaced_text(L, message->text);
         }
-        bool matches_local = session.local_text != NULL &&
-                             strcmp(session.local_text, message->text) == 0;
-        if (matches_local) {
-            mark_buffer_saved(L);
-        } else if (!session.dirty && session.sent_text == NULL) {
-            editor_replace_buffer(L, session.buffer, message->text);
-            char *text = strdup(message->text);
-            if (text == NULL) {
-                luaL_error(L, "Could not copy the server snapshot");
-                return;
-            }
-            free(session.local_text);
-            session.local_text = text;
-        }
+        show_server_text(L, message->text);
     }
 
     session.revision = message->revision;
     free(session.server_text);
     session.server_text = message->text;
     message->text = NULL;
-    const char *known = session.sent_text != NULL ? session.sent_text : session.server_text;
-    session.dirty = strcmp(session.local_text, known) != 0;
 }
 
 static void receive_server_replies(lua_State *L)
