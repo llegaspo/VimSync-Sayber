@@ -159,9 +159,9 @@ static void handle_server_reply(lua_State *L, struct message *message)
             free(session.local_text);
             session.local_text = text;
         }
-        session.revision = message->revision;
     }
 
+    session.revision = message->revision;
     free(session.server_text);
     session.server_text = message->text;
     message->text = NULL;
