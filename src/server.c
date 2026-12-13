@@ -1,4 +1,4 @@
-// Accepts clients and sends the files they open.
+// Shares files and saves client edits.
 #include "server.h"
 #include "network.h"
 
@@ -67,6 +67,14 @@ static void reject_client(struct client *client, const char *reason)
     client->closing = true;
 }
 
+static void send_snapshot(struct client *client, enum message_type type)
+{
+    struct document *doc = client->doc;
+    if (queue_message(&client->conn, type, doc->revision, doc->text) < 0) {
+        close_client(client);
+    }
+}
+
 static struct document *find_document(struct server *server, const char *path, char *error)
 {
     struct document *free_slot = NULL;
@@ -89,12 +97,8 @@ static struct document *find_document(struct server *server, const char *path, c
     return free_slot;
 }
 
-static void handle_message(struct server *server, struct client *client, struct message *message)
+static void handle_open(struct server *server, struct client *client, struct message *message)
 {
-    if (client->doc != NULL) {
-        reject_client(client, "Unexpected message after OPEN");
-        return;
-    }
     if (message->type != MSG_OPEN || message->revision != 0) {
         reject_client(client, "Expected OPEN at revision 0");
         return;
@@ -111,8 +115,33 @@ static void handle_message(struct server *server, struct client *client, struct 
     }
     client->doc = doc;
     doc->users++;
-    if (queue_message(&client->conn, MSG_STATE, doc->revision, doc->text) < 0) {
-        close_client(client);
+    send_snapshot(client, MSG_STATE);
+}
+
+static void handle_message(struct server *server, struct client *client, struct message *message)
+{
+    if (client->doc == NULL) {
+        handle_open(server, client, message);
+        return;
+    }
+    struct document *doc = client->doc;
+    if (message->type != MSG_EDIT || message->revision != doc->revision ||
+        !is_valid_text(message->text, message->length)) {
+        reject_client(client, "Invalid edit, revision or text");
+        return;
+    }
+    char error[ERROR_SIZE];
+    int result = document_apply_edit(doc, message->text, message->revision, error);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct client *other = &server->clients[i];
+        if (other->doc != doc) {
+            continue;
+        }
+        if (result < 0) {
+            reject_client(other, error);
+        } else if (result > 0 || other == client) {
+            send_snapshot(other, MSG_STATE);
+        }
     }
 }
 
