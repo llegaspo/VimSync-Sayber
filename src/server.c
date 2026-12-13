@@ -139,7 +139,9 @@ static void handle_message(struct server *server, struct client *client, struct 
         }
         if (result < 0) {
             reject_client(other, error);
-        } else if (result > 0 || other == client) {
+        } else if (other == client) {
+            send_snapshot(other, MSG_SAVED);
+        } else if (result > 0) {
             send_snapshot(other, MSG_STATE);
         }
     }
