@@ -17,11 +17,13 @@ LUA_LIBS = $$($(PKG_CONFIG) --libs "$(VIM_LUA_PKG)")
 WIRE_SOURCES = src/network.c src/protocol.c
 WIRE_HEADERS = src/network.h src/protocol.h
 WIRE_OBJECTS = $(WIRE_SOURCES:%.c=$(BUILD)/%.o)
+SERVER_SOURCES = src/server_main.c src/server.c src/document.c $(WIRE_SOURCES)
+SERVER_HEADERS = src/server.h src/document.h $(WIRE_HEADERS)
 PLUGIN_SOURCES = src/plugin.c src/editor.c $(WIRE_SOURCES)
 PLUGIN = $(BUILD)/vim/$(VIM_LUA_VERSION)/vimsync.so
 
 .PHONY: all check-lua test
-all: check-lua $(BUILD)/vimsync $(PLUGIN) $(BUILD)/src/document.o
+all: check-lua $(BUILD)/vimsync $(BUILD)/vimsync-server $(PLUGIN) $(BUILD)/src/document.o
 
 # An empty result also catches a missing dynamic Lua library.
 check-lua:
@@ -46,6 +48,10 @@ $(BUILD)/src/document.o: src/document.h
 $(BUILD)/vimsync: src/launcher.c $(WIRE_SOURCES) $(WIRE_HEADERS)
 	@mkdir -p "$(@D)"
 	$(COMPILE) $(LDFLAGS) -o "$@" src/launcher.c $(WIRE_SOURCES) $(LDLIBS)
+
+$(BUILD)/vimsync-server: $(SERVER_SOURCES) $(SERVER_HEADERS)
+	@mkdir -p "$(@D)"
+	$(COMPILE) $(LDFLAGS) -o "$@" $(SERVER_SOURCES) $(LDLIBS)
 
 $(PLUGIN): $(PLUGIN_SOURCES) src/editor.h $(WIRE_HEADERS) | check-lua
 	@mkdir -p "$(@D)"
