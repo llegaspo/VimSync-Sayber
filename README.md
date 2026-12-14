@@ -217,5 +217,7 @@ make test
 
 The suite checks wire framing, addresses, and text validation. It starts a
 server on IPv4 loopback to check client replies, saved files, and conflict
-copies. It also starts Vim in a pseudo-terminal, types a line, and verifies
-the text Vim writes to a temporary probe file.
+copies. It also starts Vim through `build/vimsync` in a pseudo-terminal and
+checks the plugin status and typed text through a temporary probe file.
+Two Vim sessions check that live typing reaches the other editor before the
+writer leaves Insert mode and that shared edits preserve line endings.

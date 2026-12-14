@@ -58,7 +58,7 @@ $(PLUGIN): $(PLUGIN_SOURCES) src/editor.h $(WIRE_HEADERS) | check-lua
 	$(COMPILE) -fPIC -shared $(LUA_CFLAGS) $(LDFLAGS) -o "$@" $(PLUGIN_SOURCES) $(LUA_LIBS) $(LDLIBS)
 
 test: all $(BUILD)/test-suite
-	"$(BUILD)/test-suite" "$(VIM_BIN)" "$(BUILD)/vimsync-server"
+	"$(BUILD)/test-suite" "$$(command -v "$(VIM_BIN)")" "$(BUILD)/vimsync-server" "$(BUILD)/vimsync"
 
 $(WIRE_OBJECTS): $(WIRE_HEADERS)
 
