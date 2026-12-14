@@ -287,6 +287,9 @@ static void check_paths(int root_fd, const char *root, const char *path,
 static int file_equals(const char *path, const char *expected)
 {
     int fd = open(path, O_RDONLY);
+    if (fd < 0 && errno == ENOENT) {
+        return 0;
+    }
     CHECK(fd >= 0);
     size_t length = strlen(expected);
     char *text = malloc(length + 1);
@@ -581,7 +584,7 @@ static void test_document(void)
 }
 
 static pid_t start_vim(const char *launcher, const char *home, const char *probe,
-                       int *terminal)
+                       const char *address, int *terminal)
 {
     struct winsize size = {.ws_row = 24, .ws_col = 80};
     pid_t child = forkpty(terminal, NULL, NULL, &size);
@@ -603,12 +606,13 @@ static pid_t start_vim(const char *launcher, const char *home, const char *probe
         if (path_result < 0 || setenv("TERM", "xterm", 1) < 0 ||
             setenv("VIMINIT", "set nomore shortmess+=I viminfofile=NONE", 1) < 0 ||
             setenv("HOME", home, 1) < 0 ||
+            setenv("TMPDIR", home, 1) < 0 ||
             setenv("XDG_CONFIG_HOME", home, 1) < 0 ||
             setenv("XDG_CACHE_HOME", home, 1) < 0 ||
             setenv("VS_TEST_PROBE", probe, 1) < 0 || chdir(home) < 0) {
             _exit(126);
         }
-        execl(launcher, launcher, (char *)NULL);
+        execl(launcher, launcher, address, (char *)NULL);
         _exit(127);
     }
     return child;
@@ -628,6 +632,15 @@ static void drain_terminal(struct pollfd *output)
     }
     if (count == 0 || (count < 0 && errno != EINTR)) {
         output->fd = -1;
+    }
+}
+
+static void kill_test_child(pid_t child)
+{
+    if (child > 0) {
+        kill(child, SIGKILL);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+        }
     }
 }
 
@@ -658,9 +671,7 @@ static int wait_for_child(pid_t child, int terminal, const char *name)
     }
 
     fprintf(stderr, "%s did not exit within %d ms.\n", name, TIMEOUT_MS);
-    kill(child, SIGKILL);
-    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
-    }
+    kill_test_child(child);
     return 1;
 }
 
@@ -742,13 +753,20 @@ static int remove_test_entry(const char *path, const struct stat *info,
 static pid_t server_pid;
 static char server_root[] = "/tmp/vimsync-server-XXXXXX";
 
-static void cleanup_server(void)
+struct sync_editor {
+    pid_t pid;
+    struct pollfd output;
+    char probe[sizeof(server_root) + sizeof("/vim-1/probe")];
+};
+
+static struct sync_editor sync_editors[2];
+
+static void cleanup_sync_test(void)
 {
-    if (server_pid > 0) {
-        kill(server_pid, SIGKILL);
-        while (waitpid(server_pid, NULL, 0) < 0 && errno == EINTR) {
-        }
+    for (size_t i = 0; i < 2; i++) {
+        kill_test_child(sync_editors[i].pid);
     }
+    kill_test_child(server_pid);
     if (server_root[0] != '\0') {
         nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS);
     }
@@ -854,7 +872,7 @@ static void close_test_client(struct test_client *client)
 static void test_server(const char *program)
 {
     CHECK(mkdtemp(server_root) != NULL);
-    CHECK(atexit(cleanup_server) == 0);
+    CHECK(atexit(cleanup_sync_test) == 0);
     char path[sizeof(server_root) + sizeof("/notes.txt")];
     snprintf(path, sizeof(path), "%s/notes.txt", server_root);
     write_file(path, "start\n", strlen("start\n"));
@@ -888,9 +906,127 @@ static void test_server(const char *program)
     struct test_client reopened = open_shared_file(port, path, "stale edit\n");
     close_test_client(&reopened);
     stop_server();
+    puts("PASS server replies, persisted edits, conflict copies, and restart");
+}
+
+static void start_sync_editor(unsigned index, const char *vim, const char *launcher,
+                              const char *address)
+{
+    struct sync_editor *editor = &sync_editors[index];
+    char home[sizeof(server_root) + sizeof("/vim-1")];
+    snprintf(home, sizeof(home), "%s/vim-%c", server_root,
+             index == 0 ? 'a' : 'b');
+    CHECK(mkdir(home, 0700) == 0);
+    char vim_link[sizeof(home) + sizeof("/vim")];
+    snprintf(vim_link, sizeof(vim_link), "%s/vim", home);
+    CHECK(symlink(vim, vim_link) == 0);
+    snprintf(editor->probe, sizeof(editor->probe), "%s/probe", home);
+    editor->pid = start_vim(launcher, home, editor->probe, address, &editor->output.fd);
+    CHECK(editor->pid > 0);
+    editor->output.events = POLLIN;
+    wait_for_fd(editor->output.fd, POLLIN, current_time_ms() + TIMEOUT_MS);
+}
+
+static void expect_sync_buffer(struct sync_editor *editor, const char *expected)
+{
+    const char probe_keys[] = ":call writefile([luaeval('VimSync.status()'), "
+                              "&l:fileformat, string(&l:endofline)] + "
+                              "getline(1, '$'), $VS_TEST_PROBE, 'b')\r";
+    CHECK(unlink(editor->probe) == 0 || errno == ENOENT);
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
+    do {
+        CHECK(editor->output.fd >= 0);
+        CHECK(type_keys(editor->output.fd, probe_keys) == 0);
+        int64_t next_probe = current_time_ms() + 120;
+        do {
+            if (file_equals(editor->probe, expected)) {
+                return;
+            }
+            drain_terminal(&sync_editors[0].output);
+            drain_terminal(&sync_editors[1].output);
+        } while (current_time_ms() < next_probe && current_time_ms() < deadline);
+    } while (current_time_ms() < deadline);
+    fprintf(stderr, "Vim did not report the expected buffer <%s>.\n", expected);
+    exit(EXIT_FAILURE);
+}
+
+static void stop_sync_editor(struct sync_editor *editor)
+{
+    CHECK(type_keys(editor->output.fd, "\033:qa!\r") == 0);
+    int result = wait_for_child(editor->pid, editor->output.fd, "Vim");
+    editor->pid = 0;
+    CHECK(close(editor->output.fd) == 0);
+    CHECK(result == 0);
+}
+
+static void test_two_vims(const char *server, const char *vim, const char *launcher)
+{
+    const char original[] = "seed\r\nmiddle\r\nlast";
+    char path[sizeof(server_root) + sizeof("/sync.txt")];
+    snprintf(path, sizeof(path), "%s/sync.txt", server_root);
+    write_file(path, original, strlen(original));
+    char port[6];
+    start_server(server, port);
+    struct test_client observer = open_shared_file(port, path, original);
+
+    char address[sizeof(path) + sizeof("127.0.0.1:65535:")];
+    snprintf(address, sizeof(address), "127.0.0.1:%s:%s", port, path);
+    start_sync_editor(0, vim, launcher, address);
+    start_sync_editor(1, vim, launcher, address);
+    struct sync_editor *first = &sync_editors[0];
+    struct sync_editor *second = &sync_editors[1];
+    expect_sync_buffer(first, "Connected\ndos\n0\nseed\nmiddle\nlast");
+    expect_sync_buffer(second, "Connected\ndos\n0\nseed\nmiddle\nlast");
+
+    // Record actual mode transitions so the check can catch an early exit from Insert mode.
+    const char keys[] = ":autocmd InsertEnter * call writefile(['insert'], $HOME . '/mode', 'b')\r"
+                       ":autocmd InsertLeave * call writefile(['normal'], $HOME . '/mode', 'b')\r"
+                       "gg0iLIVE ";
+    CHECK(type_keys(first->output.fd, keys) == 0);
+    expect_server_message(&observer, MSG_STATE, 2, "LIVE seed\r\nmiddle\r\nlast");
+    CHECK(file_equals(path, "LIVE seed\r\nmiddle\r\nlast"));
+    expect_sync_buffer(second, "Connected\ndos\n0\nLIVE seed\nmiddle\nlast");
+    char mode[sizeof(server_root) + sizeof("/vim-a/mode")];
+    snprintf(mode, sizeof(mode), "%s/vim-a/mode", server_root);
+    CHECK(file_equals(mode, "insert"));
+    CHECK(type_keys(first->output.fd, "\033") == 0);
+
+    CHECK(type_keys(second->output.fd, "ggjdG") == 0);
+    expect_server_message(&observer, MSG_STATE, 3, "LIVE seed");
+    CHECK(file_equals(path, "LIVE seed"));
+    expect_sync_buffer(first, "Connected\nunix\n0\nLIVE seed");
+
+    // Send other line endings through the server, then let Vim edit each one.
+    const struct {
+        const char *text;
+        const char *probe;
+        const char *edited;
+    } fixtures[] = {
+        {"one\ntwo\n", "Connected\nunix\n1\none\ntwo", "Xone\ntwo\n"},
+        {"one\r\ntwo\r\n", "Connected\ndos\n1\none\ntwo", "Xone\r\ntwo\r\n"},
+        {"short", "Connected\nunix\n0\nshort", "Xshort"},
+        {"short\n\n", "Connected\nunix\n1\nshort\n", "Xshort\n\n"},
+    };
+    uint32_t revision = 3;
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        send_message(&observer, MSG_EDIT, revision, fixtures[i].text);
+        revision++;
+        expect_server_message(&observer, MSG_SAVED, revision, fixtures[i].text);
+        expect_sync_buffer(first, fixtures[i].probe);
+        expect_sync_buffer(second, fixtures[i].probe);
+        CHECK(type_keys(first->output.fd, "gg0iX\033") == 0);
+        revision++;
+        expect_server_message(&observer, MSG_STATE, revision, fixtures[i].edited);
+        CHECK(file_equals(path, fixtures[i].edited));
+    }
+
+    stop_sync_editor(first);
+    stop_sync_editor(second);
+    close_test_client(&observer);
+    stop_server();
     CHECK(nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) == 0);
     server_root[0] = '\0';
-    puts("PASS server replies, persisted edits, conflict copies, and restart");
+    puts("PASS two Vims shared live typing, shorter text, and exact line endings");
 }
 
 int main(int argc, char **argv)
@@ -914,6 +1050,7 @@ int main(int argc, char **argv)
     puts("PASS wire bytes, stream framing, address parsing, UTF-8, and loopback TCP");
     test_document();
     test_server(argv[2]);
+    test_two_vims(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
@@ -932,7 +1069,7 @@ int main(int argc, char **argv)
         perror("link test Vim");
     } else {
         int terminal;
-        pid_t child = start_vim(launcher, home, probe, &terminal);
+        pid_t child = start_vim(launcher, home, probe, NULL, &terminal);
         if (child < 0) {
             perror("forkpty");
         } else {
