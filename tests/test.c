@@ -1,6 +1,8 @@
 #define _XOPEN_SOURCE 700
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ftw.h>
 #include <poll.h>
 #include <pty.h>
@@ -10,9 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "document.h"
 #include "network.h"
 #include "protocol.h"
 
@@ -55,15 +59,21 @@ static void test_text_validation(void)
     CHECK(!is_valid_text("a\nb\r\n", 5));
 }
 
+static void check_message(const struct message *message, enum message_type type,
+                          uint32_t revision, const char *text)
+{
+    CHECK(message->type == type);
+    CHECK(message->revision == revision);
+    CHECK(message->length == strlen(text));
+    CHECK(strcmp(message->text, text) == 0);
+}
+
 static void expect_wire_message(struct connection *conn, enum message_type type,
                                 uint32_t revision, const char *text)
 {
     struct message message;
     CHECK(next_message(conn, &message) == 1);
-    CHECK(message.type == type);
-    CHECK(message.revision == revision);
-    CHECK(message.length == strlen(text));
-    CHECK(strcmp(message.text, text) == 0);
+    check_message(&message, type, revision, text);
     free(message.text);
 }
 
@@ -107,7 +117,7 @@ static void test_wire_framing(void)
     connection_free(&conn);
 }
 
-static void wait_for_socket(int fd, short events, int64_t deadline)
+static void wait_for_fd(int fd, short events, int64_t deadline)
 {
     struct pollfd ready = {.fd = fd, .events = events};
     int result;
@@ -135,10 +145,10 @@ static void test_loopback(void)
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
     int client = connect_to_server("127.0.0.1", port_text);
     CHECK(client >= 0);
-    wait_for_socket(client, POLLOUT, deadline);
+    wait_for_fd(client, POLLOUT, deadline);
     CHECK(finish_connecting(client) == 0);
 
-    wait_for_socket(listener, POLLIN, deadline);
+    wait_for_fd(listener, POLLIN, deadline);
     int peer = accept(listener, NULL, NULL);
     CHECK(peer >= 0);
     CHECK(set_nonblocking(peer) == 0);
@@ -148,11 +158,11 @@ static void test_loopback(void)
     const char text[] = "loopback\n";
     CHECK(queue_message(&sender, MSG_EDIT, 7, text) == 0);
     while (sender.outgoing.length > 0) {
-        wait_for_socket(client, POLLOUT, deadline);
+        wait_for_fd(client, POLLOUT, deadline);
         CHECK(send_bytes(&sender, client) == 0);
     }
     while (receiver.incoming.length < HEADER_SIZE + sizeof(text) - 1) {
-        wait_for_socket(peer, POLLIN, deadline);
+        wait_for_fd(peer, POLLIN, deadline);
         CHECK(receive_bytes(&receiver, peer) == 0);
     }
     expect_wire_message(&receiver, MSG_EDIT, 7, text);
@@ -163,6 +173,410 @@ static void test_loopback(void)
     close(peer);
     close(client);
     close(listener);
+}
+
+static void write_file(const char *path, const char *text, size_t length)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+    CHECK(fd >= 0);
+    CHECK(write_all(fd, text, length) == 0);
+    CHECK(close(fd) == 0);
+}
+
+static void check_open(int root_fd, const char *root, const char *path,
+                       const char *expected)
+{
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE] = {0};
+    int result = document_open(&doc, root_fd, root, path, error);
+    if (result != 0) {
+        fprintf(stderr, "FAIL opening %s: %s\n", path, error);
+        exit(1);
+    }
+    CHECK(strcmp(doc.text, expected) == 0);
+    CHECK(strcmp(doc.name, "notes.txt") == 0);
+    CHECK(strcmp(doc.path, path) == 0);
+    CHECK(doc.revision == 1);
+    CHECK(doc.users == 0);
+    int owned_fd = doc.dir_fd;
+    document_close(&doc);
+    CHECK(doc.text == NULL);
+    CHECK(doc.dir_fd == -1);
+    CHECK(fcntl(owned_fd, F_GETFD) == -1 && errno == EBADF);
+    CHECK(fcntl(root_fd, F_GETFD) >= 0);
+    document_close(&doc);
+}
+
+static void check_refused(int root_fd, const char *root, const char *path)
+{
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE] = {0};
+    int result = document_open(&doc, root_fd, root, path, error);
+    if (result != -1) {
+        fprintf(stderr, "FAIL expected file to be refused: %s\n", path);
+        document_close(&doc);
+        exit(1);
+    }
+    CHECK(error[0] != '\0');
+    CHECK(doc.text == NULL);
+    CHECK(doc.dir_fd == -1);
+    document_close(&doc);
+    CHECK(fcntl(root_fd, F_GETFD) >= 0);
+}
+
+static void check_paths(int root_fd, const char *root, const char *path,
+                         const char *folder)
+{
+    char reserved[128];
+    snprintf(reserved, sizeof(reserved), "%s/.vimsync-history", root);
+    write_file(reserved, "Recovery\n", 9);
+    check_refused(root_fd, root, reserved);
+    CHECK(unlink(reserved) == 0);
+    CHECK(mkdir(reserved, 0700) == 0);
+    char previous[256];
+    snprintf(previous, sizeof(previous), "%s/previous", reserved);
+    write_file(previous, "Recovery\n", 9);
+    check_refused(root_fd, root, previous);
+    CHECK(unlink(previous) == 0);
+    CHECK(rmdir(reserved) == 0);
+
+    char nested[256];
+    snprintf(nested, sizeof(nested), "%s/notes.txt", folder);
+    write_file(nested, "Nested\n", 7);
+    check_open(root_fd, root, nested, "Nested\n");
+    char invalid[256];
+    snprintf(invalid, sizeof(invalid), "%s/../notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/./notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s//notes.txt", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/notes.txt/", folder);
+    check_refused(root_fd, root, invalid);
+    snprintf(invalid, sizeof(invalid), "%s/.vimsync-tmp-test", folder);
+    write_file(invalid, "Temporary\n", 10);
+    check_refused(root_fd, root, invalid);
+    CHECK(unlink(invalid) == 0);
+
+    char linked_folder[128];
+    snprintf(linked_folder, sizeof(linked_folder), "%s/linked-folder", root);
+    CHECK(symlink(folder, linked_folder) == 0);
+    snprintf(invalid, sizeof(invalid), "%s/notes.txt", linked_folder);
+    check_refused(root_fd, root, invalid);
+    CHECK(unlink(linked_folder) == 0);
+    CHECK(unlink(nested) == 0);
+
+    write_file(path, "Root\n", 5);
+    char hard_link[128];
+    snprintf(hard_link, sizeof(hard_link), "%s/hard-link", root);
+    CHECK(link(path, hard_link) == 0);
+    check_refused(root_fd, root, path);
+    check_refused(root_fd, root, hard_link);
+    CHECK(unlink(hard_link) == 0);
+    check_open(root_fd, root, path, "Root\n");
+
+    char pipe_path[128];
+    snprintf(pipe_path, sizeof(pipe_path), "%s/pipe", root);
+    CHECK(mkfifo(pipe_path, 0600) == 0);
+    check_refused(root_fd, root, pipe_path);
+    CHECK(unlink(pipe_path) == 0);
+    puts("PASS nested files, reserved paths, path components, linked folders, hard links and FIFOs");
+}
+
+static int file_equals(const char *path, const char *expected)
+{
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    size_t length = strlen(expected);
+    char *text = malloc(length + 1);
+    CHECK(text != NULL);
+    size_t used = 0;
+    while (used < length + 1) {
+        ssize_t count = read(fd, text + used, length + 1 - used);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        CHECK(count >= 0);
+        if (count == 0) {
+            break;
+        }
+        used += (size_t)count;
+    }
+    CHECK(close(fd) == 0);
+    int equal = used == length && memcmp(text, expected, length) == 0;
+    free(text);
+    return equal;
+}
+
+static int check_saving(int root_fd, const char *root, const char *path)
+{
+    write_file(path, "Before\n", 7);
+    CHECK(chmod(path, 0640) == 0);
+    struct stat before;
+    CHECK(stat(path, &before) == 0);
+    int old_fd = open(path, O_RDONLY);
+    CHECK(old_fd >= 0);
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE];
+    CHECK(document_open(&doc, root_fd, root, path, error) == 0);
+    CHECK(document_apply_edit(&doc, "After\n", 1, error) == 1);
+    CHECK(file_equals(path, "After\n"));
+    CHECK(strcmp(doc.text, "After\n") == 0 && doc.revision == 2);
+    char old_text[16];
+    CHECK(read(old_fd, old_text, sizeof(old_text)) == 7);
+    CHECK(memcmp(old_text, "Before\n", 7) == 0);
+    CHECK(close(old_fd) == 0);
+    struct stat after;
+    CHECK(stat(path, &after) == 0);
+    int failures = 0;
+    if ((before.st_mode & 0777) != (after.st_mode & 0777)) {
+        fprintf(stderr, "FAIL permissions: before %03o, after %03o\n",
+                (unsigned)(before.st_mode & 0777), (unsigned)(after.st_mode & 0777));
+        failures++;
+    } else {
+        puts("PASS file permissions preserved");
+    }
+    CHECK(document_apply_edit(&doc, "After\n", 1, error) == 0);
+    CHECK(doc.revision == 2);
+    CHECK(document_apply_edit(&doc, "", 2, error) == 1);
+    CHECK(file_equals(path, "") && doc.text[0] == '\0' && doc.revision == 3);
+    char *large = malloc(262146);
+    CHECK(large != NULL);
+    memset(large, 'x', 262145);
+    large[262145] = '\0';
+    CHECK(document_apply_edit(&doc, large, 3, error) == -1);
+    CHECK(error[0] != '\0');
+    CHECK(file_equals(path, "") && doc.revision == 3);
+    large[262144] = '\0';
+    CHECK(document_apply_edit(&doc, large, 3, error) == 1);
+    CHECK(file_equals(path, large) && doc.revision == 4);
+    free(large);
+    write_file(path, "External\n", 9);
+    CHECK(document_apply_edit(&doc, "Do not overwrite\n", 4, error) == -1);
+    CHECK(error[0] != '\0');
+    CHECK(file_equals(path, "External\n") && doc.revision == 4);
+    document_close(&doc);
+    CHECK(chmod(path, 0440) == 0);
+    CHECK(document_open(&doc, root_fd, root, path, error) == 0);
+    CHECK(document_apply_edit(&doc, "Read only\n", 1, error) == -1);
+    CHECK(file_equals(path, "External\n") && doc.revision == 1);
+    CHECK(chmod(path, 0640) == 0);
+    doc.revision = UINT32_MAX;
+    CHECK(document_apply_edit(&doc, "No wrap\n", UINT32_MAX, error) == -1);
+    CHECK(file_equals(path, "External\n") && doc.revision == UINT32_MAX);
+    document_close(&doc);
+    DIR *dir = opendir(root);
+    CHECK(dir != NULL);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        CHECK(strncmp(entry->d_name, ".vimsync-tmp-", strlen(".vimsync-tmp-")) != 0);
+    }
+    CHECK(closedir(dir) == 0);
+    puts("PASS atomic saves, empty saves, no-op edits, size limits and rejected edits");
+    return failures;
+}
+
+static void clear_history(const char *root)
+{
+    char history[128];
+    snprintf(history, sizeof(history), "%s/.vimsync-history", root);
+    char folder[256];
+    snprintf(folder, sizeof(folder), "%s/notes.txt", history);
+    DIR *dir = opendir(folder);
+    if (dir == NULL) {
+        CHECK(errno == ENOENT);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+        CHECK(unlink(path) == 0);
+    }
+    CHECK(closedir(dir) == 0);
+    CHECK(rmdir(folder) == 0);
+    CHECK(rmdir(history) == 0);
+}
+
+// A null expected text counts every conflict copy.
+static int count_conflicts(const char *folder, const char *expected)
+{
+    int count = 0;
+    DIR *dir = opendir(folder);
+    CHECK(dir != NULL);
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, "conflict") != 0 &&
+            strncmp(entry->d_name, "conflict-", strlen("conflict-")) != 0) {
+            continue;
+        }
+        char path[512];
+        int length = snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+        CHECK(length >= 0 && (size_t)length < sizeof(path));
+        struct stat info;
+        CHECK(stat(path, &info) == 0 && (info.st_mode & 0777) == 0600);
+        if (expected == NULL || file_equals(path, expected)) {
+            count++;
+        }
+    }
+    CHECK(closedir(dir) == 0);
+    return count;
+}
+
+static int check_history(int root_fd, const char *root, const char *path,
+                         const char *other_folder)
+{
+    clear_history(root);
+    write_file(path, "Start\n", 6);
+    struct document doc = {0};
+    char error[DOCUMENT_ERROR_SIZE];
+    CHECK(document_open(&doc, root_fd, root, path, error) == 0);
+    CHECK(document_apply_edit(&doc, "Writer A\n", 1, error) == 1);
+    char history[128];
+    snprintf(history, sizeof(history), "%s/.vimsync-history", root);
+    char folder[256];
+    snprintf(folder, sizeof(folder), "%s/notes.txt", history);
+    char previous[512];
+    snprintf(previous, sizeof(previous), "%s/previous", folder);
+    if (access(previous, F_OK) < 0) {
+        fprintf(stderr, "FAIL previous history copy was not created\n");
+        document_close(&doc);
+        return 1;
+    }
+    CHECK(file_equals(previous, "Start\n"));
+    struct stat info;
+    CHECK(stat(history, &info) == 0 && (info.st_mode & 0777) == 0700);
+    CHECK(stat(folder, &info) == 0 && (info.st_mode & 0777) == 0700);
+    CHECK(stat(previous, &info) == 0 && (info.st_mode & 0777) == 0600);
+    CHECK(count_conflicts(folder, NULL) == 0);
+    CHECK(document_apply_edit(&doc, "Writer A\n", 1, error) == 0);
+    CHECK(file_equals(previous, "Start\n"));
+    CHECK(count_conflicts(folder, NULL) == 0);
+    CHECK(document_apply_edit(&doc, "Writer B\n", 1, error) == 1);
+    CHECK(file_equals(path, "Writer B\n") && doc.revision == 3);
+    CHECK(file_equals(previous, "Writer A\n"));
+    CHECK(count_conflicts(folder, NULL) == 1);
+    CHECK(count_conflicts(folder, "Writer A\n") == 1);
+    CHECK(document_apply_edit(&doc, "Writer C\n", 1, error) == 1);
+    CHECK(file_equals(path, "Writer C\n") && doc.revision == 4);
+    CHECK(file_equals(previous, "Writer B\n"));
+    CHECK(count_conflicts(folder, NULL) == 2);
+    CHECK(count_conflicts(folder, "Writer A\n") == 1);
+    CHECK(count_conflicts(folder, "Writer B\n") == 1);
+    puts("PASS two stale saves retain both displaced texts");
+    document_close(&doc);
+    CHECK(document_open(&doc, root_fd, root, path, error) == 0);
+    CHECK(strcmp(doc.text, "Writer C\n") == 0 && doc.revision == 1);
+    CHECK(count_conflicts(folder, NULL) == 2);
+    CHECK(document_apply_edit(&doc, "Restart\n", 1, error) == 1);
+    CHECK(file_equals(previous, "Writer C\n"));
+    CHECK(count_conflicts(folder, NULL) == 2);
+    document_close(&doc);
+    clear_history(root);
+
+    write_file(path, "Safe\n", 5);
+    CHECK(document_open(&doc, root_fd, root, path, error) == 0);
+    write_file(history, "Blocked\n", 8);
+    CHECK(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    CHECK(error[0] != '\0');
+    CHECK(file_equals(path, "Safe\n") && strcmp(doc.text, "Safe\n") == 0);
+    CHECK(doc.revision == 1);
+    CHECK(unlink(history) == 0);
+    CHECK(symlink(other_folder, history) == 0);
+    CHECK(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    CHECK(file_equals(path, "Safe\n") && doc.revision == 1);
+    CHECK(unlink(history) == 0);
+    CHECK(mkdir(history, 0700) == 0);
+    CHECK(symlink(other_folder, folder) == 0);
+    CHECK(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    CHECK(file_equals(path, "Safe\n") && doc.revision == 1);
+    CHECK(unlink(folder) == 0);
+    CHECK(mkdir(folder, 0700) == 0);
+    CHECK(mkdir(previous, 0700) == 0);
+    CHECK(document_apply_edit(&doc, "Lost\n", 1, error) == -1);
+    CHECK(file_equals(path, "Safe\n") && doc.revision == 1);
+    CHECK(rmdir(previous) == 0);
+    document_close(&doc);
+    clear_history(root);
+    puts("PASS previous text, private history, reopening and failed-history saves");
+    return 0;
+}
+
+static void test_document(void)
+{
+    char root[] = "/tmp/vimsync-open-XXXXXX";
+    CHECK(mkdtemp(root) != NULL);
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY);
+    CHECK(root_fd >= 0);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/notes.txt", root);
+
+    write_file(path, "Meeting notes\n", 14);
+    check_open(root_fd, root, path, "Meeting notes\n");
+    write_file(path, "No final newline", 16);
+    check_open(root_fd, root, path, "No final newline");
+    write_file(path, "", 0);
+    check_open(root_fd, root, path, "");
+    puts("PASS text, no final newline, empty file, revision and cleanup");
+
+    char *large = malloc(262145);
+    CHECK(large != NULL);
+    memset(large, 'x', 262144);
+    large[262144] = '\0';
+    write_file(path, large, 262144);
+    check_open(root_fd, root, path, large);
+    int fd = open(path, O_WRONLY);
+    CHECK(fd >= 0);
+    CHECK(ftruncate(fd, 262145) == 0);
+    CHECK(close(fd) == 0);
+    check_refused(root_fd, root, path);
+    free(large);
+    puts("PASS 256 KiB boundary and oversized-file rejection");
+
+    char outside[128];
+    snprintf(outside, sizeof(outside), "%s-outside.txt", root);
+    write_file(outside, "Outside\n", 8);
+    check_refused(root_fd, root, outside);
+    char traversal[128];
+    snprintf(traversal, sizeof(traversal), "%s/../%s-outside.txt",
+             root, strrchr(root, '/') + 1);
+    check_refused(root_fd, root, traversal);
+    check_refused(root_fd, root, "notes.txt");
+    check_refused(root_fd, root, root);
+    char too_long[4097];
+    memset(too_long, 'x', sizeof(too_long) - 1);
+    too_long[0] = '/';
+    too_long[sizeof(too_long) - 1] = '\0';
+    check_refused(root_fd, root, too_long);
+    char missing[128];
+    snprintf(missing, sizeof(missing), "%s/missing.txt", root);
+    check_refused(root_fd, root, missing);
+
+    char folder[128];
+    snprintf(folder, sizeof(folder), "%s/folder", root);
+    CHECK(mkdir(folder, 0700) == 0);
+    check_refused(root_fd, root, folder);
+    char link_path[128];
+    snprintf(link_path, sizeof(link_path), "%s/link.txt", root);
+    CHECK(symlink(outside, link_path) == 0);
+    check_refused(root_fd, root, link_path);
+    puts("PASS outside paths, traversal, relative paths, long paths, missing files, directories and symlinks");
+
+    check_paths(root_fd, root, path, folder);
+    int failures = check_saving(root_fd, root, path);
+    failures += check_history(root_fd, root, path, folder);
+
+    CHECK(unlink(link_path) == 0);
+    CHECK(rmdir(folder) == 0);
+    CHECK(unlink(path) == 0);
+    CHECK(unlink(outside) == 0);
+    CHECK(close(root_fd) == 0);
+    CHECK(rmdir(root) == 0);
+    CHECK(failures == 0);
+    puts("All document checks passed.");
 }
 
 static pid_t start_vim(const char *vim, const char *home, const char *probe,
@@ -187,7 +601,7 @@ static pid_t start_vim(const char *vim, const char *home, const char *probe,
 }
 
 // Drain Vim's screen output so a full terminal cannot block it.
-static void drain_vim_output(struct pollfd *output)
+static void drain_terminal(struct pollfd *output)
 {
     if (poll(output, 1, 15) <= 0) {
         return;
@@ -203,7 +617,7 @@ static void drain_vim_output(struct pollfd *output)
     }
 }
 
-static int wait_for_vim(pid_t child, int terminal)
+static int wait_for_child(pid_t child, int terminal, const char *name)
 {
     struct pollfd output = {.fd = terminal, .events = POLLIN};
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
@@ -215,9 +629,9 @@ static int wait_for_vim(pid_t child, int terminal)
                 return 0;
             }
             if (WIFEXITED(status)) {
-                fprintf(stderr, "Vim exited with status %d.\n", WEXITSTATUS(status));
+                fprintf(stderr, "%s exited with status %d.\n", name, WEXITSTATUS(status));
             } else {
-                fputs("Vim did not exit normally.\n", stderr);
+                fprintf(stderr, "%s did not exit normally.\n", name);
             }
             return 1;
         }
@@ -226,10 +640,10 @@ static int wait_for_vim(pid_t child, int terminal)
             return 1;
         }
 
-        drain_vim_output(&output);
+        drain_terminal(&output);
     }
 
-    fprintf(stderr, "Vim did not exit within %d ms.\n", TIMEOUT_MS);
+    fprintf(stderr, "%s did not exit within %d ms.\n", name, TIMEOUT_MS);
     kill(child, SIGKILL);
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
     }
@@ -277,7 +691,7 @@ static int wait_for_probe(int terminal, const char *probe)
                     expected, TIMEOUT_MS);
             return 1;
         }
-        drain_vim_output(&output);
+        drain_terminal(&output);
     }
 }
 
@@ -309,10 +723,164 @@ static int remove_test_entry(const char *path, const struct stat *info,
     return remove(path);
 }
 
+static pid_t server_pid;
+static char server_root[] = "/tmp/vimsync-server-XXXXXX";
+
+static void cleanup_server(void)
+{
+    if (server_pid > 0) {
+        kill(server_pid, SIGKILL);
+        while (waitpid(server_pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+    if (server_root[0] != '\0') {
+        nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS);
+    }
+}
+
+static void start_server(const char *program, char port[6])
+{
+    int output[2];
+    CHECK(pipe(output) == 0);
+    server_pid = fork();
+    CHECK(server_pid >= 0);
+    if (server_pid == 0) {
+        close(output[0]);
+        if (dup2(output[1], STDOUT_FILENO) < 0) {
+            _exit(126);
+        }
+        if (output[1] != STDOUT_FILENO) {
+            close(output[1]);
+        }
+        // Let the OS choose a free port so concurrent tests do not clash.
+        execl(program, program, "-b", "127.0.0.1", "-p", "0", server_root,
+              (char *)NULL);
+        perror(program);
+        _exit(127);
+    }
+
+    CHECK(close(output[1]) == 0);
+    wait_for_fd(output[0], POLLIN, current_time_ms() + TIMEOUT_MS);
+    char line[256];
+    ssize_t count = read(output[0], line, sizeof(line) - 1);
+    CHECK(count > 0);
+    line[count] = '\0';
+    CHECK(close(output[0]) == 0);
+    unsigned bound_port;
+    CHECK(sscanf(line, "VimSync listening on 127.0.0.1 port %u", &bound_port) == 1);
+    CHECK(bound_port > 0 && bound_port <= 65535);
+    snprintf(port, 6, "%u", bound_port);
+}
+
+static void stop_server(void)
+{
+    CHECK(kill(server_pid, SIGINT) == 0);
+    int result = wait_for_child(server_pid, -1, "Server");
+    server_pid = 0;
+    CHECK(result == 0);
+}
+
+struct test_client {
+    int fd;
+    struct connection conn;
+};
+
+static void send_message(struct test_client *client, enum message_type type,
+                         uint32_t revision, const char *text)
+{
+    CHECK(queue_message(&client->conn, type, revision, text) == 0);
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
+    while (client->conn.outgoing.length > 0) {
+        wait_for_fd(client->fd, POLLOUT, deadline);
+        CHECK(send_bytes(&client->conn, client->fd) == 0);
+    }
+}
+
+static void expect_server_message(struct test_client *client, enum message_type type,
+                                  uint32_t revision, const char *text)
+{
+    struct message message;
+    int64_t deadline = current_time_ms() + TIMEOUT_MS;
+    int result = next_message(&client->conn, &message);
+    while (result == 0) {
+        wait_for_fd(client->fd, POLLIN, deadline);
+        CHECK(receive_bytes(&client->conn, client->fd) == 0);
+        result = next_message(&client->conn, &message);
+    }
+    CHECK(result == 1);
+    if (message.type != type || message.revision != revision || strcmp(message.text, text) != 0) {
+        fprintf(stderr, "Expected type %d at revision %u with text <%s>, "
+                        "got type %d at revision %u with text <%s>.\n",
+                type, revision, text, message.type, message.revision, message.text);
+    }
+    check_message(&message, type, revision, text);
+    free(message.text);
+}
+
+static struct test_client open_shared_file(const char *port, const char *path,
+                                          const char *text)
+{
+    struct test_client client = {.fd = connect_to_server("127.0.0.1", port)};
+    CHECK(client.fd >= 0);
+    wait_for_fd(client.fd, POLLOUT, current_time_ms() + TIMEOUT_MS);
+    CHECK(finish_connecting(client.fd) == 0);
+    send_message(&client, MSG_OPEN, 0, path);
+    expect_server_message(&client, MSG_STATE, 1, text);
+    return client;
+}
+
+static void close_test_client(struct test_client *client)
+{
+    CHECK(close(client->fd) == 0);
+    connection_free(&client->conn);
+}
+
+static void test_server(const char *program)
+{
+    CHECK(mkdtemp(server_root) != NULL);
+    CHECK(atexit(cleanup_server) == 0);
+    char path[sizeof(server_root) + sizeof("/notes.txt")];
+    snprintf(path, sizeof(path), "%s/notes.txt", server_root);
+    write_file(path, "start\n", strlen("start\n"));
+
+    char port[6];
+    start_server(program, port);
+    struct test_client first = open_shared_file(port, path, "start\n");
+    struct test_client second = open_shared_file(port, path, "start\n");
+
+    send_message(&first, MSG_EDIT, 1, "first edit\n");
+    expect_server_message(&first, MSG_SAVED, 2, "first edit\n");
+    expect_server_message(&second, MSG_STATE, 2, "first edit\n");
+    CHECK(file_equals(path, "first edit\n"));
+
+    send_message(&second, MSG_EDIT, 1, "stale edit\n");
+    expect_server_message(&second, MSG_SAVED, 3, "stale edit\n");
+    expect_server_message(&first, MSG_STATE, 3, "stale edit\n");
+    CHECK(file_equals(path, "stale edit\n"));
+    char history[sizeof(server_root) + sizeof("/.vimsync-history/notes.txt")];
+    snprintf(history, sizeof(history), "%s/.vimsync-history/notes.txt", server_root);
+    char previous[sizeof(history) + sizeof("/previous")];
+    snprintf(previous, sizeof(previous), "%s/previous", history);
+    CHECK(file_equals(previous, "first edit\n"));
+    CHECK(count_conflicts(history, NULL) == 1);
+    CHECK(count_conflicts(history, "first edit\n") == 1);
+    close_test_client(&first);
+    close_test_client(&second);
+    stop_server();
+
+    start_server(program, port);
+    struct test_client reopened = open_shared_file(port, path, "stale edit\n");
+    close_test_client(&reopened);
+    stop_server();
+    CHECK(nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) == 0);
+    server_root[0] = '\0';
+    puts("PASS server replies, persisted edits, conflict copies, and restart");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s vim\n", argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "Usage: %s vim vimsync-server\n", argv[0]);
         return 1;
     }
 
@@ -321,6 +889,8 @@ int main(int argc, char **argv)
     test_wire_framing();
     test_loopback();
     puts("PASS wire bytes, stream framing, address parsing, UTF-8, and loopback TCP");
+    test_document();
+    test_server(argv[2]);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
@@ -338,7 +908,7 @@ int main(int argc, char **argv)
         perror("forkpty");
     } else {
         result = test_vim_buffer(terminal, probe);
-        if (wait_for_vim(child, terminal) != 0) {
+        if (wait_for_child(child, terminal, "Vim") != 0) {
             result = 1;
         }
         close(terminal);
