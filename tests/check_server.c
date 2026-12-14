@@ -1,8 +1,10 @@
-// Checks file opening and edits with two TCP clients.
+// Checks shared files, edits and conflict copies.
 #include "network.h"
 #include "protocol.h"
 
 #include <errno.h>
+#include <dirent.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,7 @@
 #include <unistd.h>
 
 #define TIMEOUT_MS 3000
+#define HISTORY_PATH_SIZE (MAX_PATH_LENGTH + 32)
 
 struct test_client {
     int fd;
@@ -162,6 +165,52 @@ static void expect_file(const char *path, const char *expected)
     }
 }
 
+static void make_history_path(const char *path, char history[HISTORY_PATH_SIZE])
+{
+    const char *name = strrchr(path, '/') + 1;
+    size_t parent_length = (size_t)(name - path);
+    if (strlen(path) + sizeof(".vimsync-history/") > HISTORY_PATH_SIZE) {
+        fail("History path is too long");
+    }
+    memcpy(history, path, parent_length);
+    history[parent_length] = '\0';
+    strcat(history, ".vimsync-history/");
+    strcat(history, name);
+}
+
+static int count_conflicts(const char *history, const char *expected)
+{
+    DIR *dir = opendir(history);
+    if (dir == NULL) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        perror("Open history");
+        exit(EXIT_FAILURE);
+    }
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strncmp(entry->d_name, "conflict-", strlen("conflict-")) != 0) {
+            continue;
+        }
+        if (expected != NULL) {
+            char path[HISTORY_PATH_SIZE + NAME_MAX + 2];
+            int length = snprintf(path, sizeof(path), "%s/%s", history, entry->d_name);
+            if (length < 0 || (size_t)length >= sizeof(path)) {
+                closedir(dir);
+                fail("Conflict path is too long");
+            }
+            expect_file(path, expected);
+        }
+        count++;
+    }
+    if (closedir(dir) != 0) {
+        fail("Could not close history");
+    }
+    return count;
+}
+
 int main(int argc, char **argv)
 {
     int open_only = argc == 4 && strcmp(argv[3], "--open-only") == 0;
@@ -186,10 +235,26 @@ int main(int argc, char **argv)
     if (open_only) {
         return 0;
     }
+    char history[HISTORY_PATH_SIZE];
+    make_history_path(argv[2], history);
+    if (count_conflicts(history, NULL) != 0) {
+        fail("Use a fresh test file without conflict copies");
+    }
     send_message(&clients[0], MSG_EDIT, 1, "first edit\n");
     expect_message(&clients[0], MSG_SAVED, 2, "first edit\n");
     expect_message(&clients[1], MSG_STATE, 2, "first edit\n");
     expect_file(argv[2], "first edit\n");
     puts("PASS EDIT: writer received SAVED, peer received STATE, file updated");
+    send_message(&clients[1], MSG_EDIT, 1, "stale edit\n");
+    expect_message(&clients[1], MSG_SAVED, 3, "stale edit\n");
+    expect_message(&clients[0], MSG_STATE, 3, "stale edit\n");
+    expect_file(argv[2], "stale edit\n");
+    char previous[HISTORY_PATH_SIZE + sizeof("/previous")];
+    snprintf(previous, sizeof(previous), "%s/previous", history);
+    expect_file(previous, "first edit\n");
+    if (count_conflicts(history, "first edit\n") != 1) {
+        fail("Stale edit did not keep one conflict copy");
+    }
+    puts("PASS stale EDIT: displaced text kept in a conflict copy");
     return 0;
 }

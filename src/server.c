@@ -125,7 +125,8 @@ static void handle_message(struct server *server, struct client *client, struct 
         return;
     }
     struct document *doc = client->doc;
-    if (message->type != MSG_EDIT || message->revision != doc->revision ||
+    if (message->type != MSG_EDIT || message->revision == 0 ||
+        message->revision > doc->revision ||
         !is_valid_text(message->text, message->length)) {
         reject_client(client, "Invalid edit, revision or text");
         return;
