@@ -959,6 +959,52 @@ static void stop_sync_editor(struct sync_editor *editor)
     CHECK(result == 0);
 }
 
+static struct test_client start_fake_server(const char *vim, const char *launcher)
+{
+    strcpy(server_root, "/tmp/vimsync-server-XXXXXX");
+    CHECK(mkdtemp(server_root) != NULL);
+    unsigned port;
+    int listener = listen_for_clients("127.0.0.1", "0", &port);
+    CHECK(listener >= 0);
+
+    char path[sizeof(server_root) + sizeof("/notes.txt")];
+    snprintf(path, sizeof(path), "%s/notes.txt", server_root);
+    char address[sizeof(path) + sizeof("127.0.0.1:65535:")];
+    snprintf(address, sizeof(address), "127.0.0.1:%u:%s", port, path);
+    start_sync_editor(0, vim, launcher, address);
+    wait_for_fd(listener, POLLIN, current_time_ms() + TIMEOUT_MS);
+    struct test_client client = {.fd = accept(listener, NULL, NULL)};
+    CHECK(client.fd >= 0 && set_nonblocking(client.fd) == 0);
+    CHECK(close(listener) == 0);
+    expect_server_message(&client, MSG_OPEN, 0, path);
+    send_message(&client, MSG_STATE, 1, "base\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nbase");
+    return client;
+}
+
+static void stop_fake_server(struct test_client *client)
+{
+    stop_sync_editor(&sync_editors[0]);
+    sync_editors[0].output.fd = -1;
+    close_test_client(client);
+    CHECK(nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) == 0);
+    server_root[0] = '\0';
+}
+
+static void test_slow_write(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    CHECK(type_keys(sync_editors[0].output.fd, ":call setline(1, 'slow save') | write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "slow save\n");
+
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 3000) == 0);
+    send_message(&client, MSG_SAVED, 2, "slow save\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nslow save");
+    stop_fake_server(&client);
+    puts("PASS write accepts SAVED after three seconds");
+}
+
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
 {
     const char original[] = "seed\r\nmiddle\r\nlast";
@@ -1051,6 +1097,7 @@ int main(int argc, char **argv)
     test_document();
     test_server(argv[2]);
     test_two_vims(argv[2], vim, launcher);
+    test_slow_write(vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
