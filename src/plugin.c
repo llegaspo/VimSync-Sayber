@@ -7,7 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Local text, pending edit, and last server snapshot. */
+// Local text, pending edit, and last server snapshot.
 static struct sync_session {
     char *local_text;
     char *sent_text;
