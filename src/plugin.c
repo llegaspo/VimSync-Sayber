@@ -31,7 +31,6 @@ static struct sync_session {
 } session = {.fd = -1, .timer = -1};
 
 static int save_draft(const char *text, char path[PATH_MAX]);
-static int vimsync_disconnect(lua_State *L);
 
 static void push_vim_function(lua_State *L, const char *name)
 {
@@ -227,11 +226,63 @@ static int sync_once(lua_State *L)
     return 0;
 }
 
+static bool has_pending_text(void)
+{
+    return session.local_text != NULL && (session.dirty || session.sent_text != NULL);
+}
+
+static void end_session(lua_State *L)
+{
+    if (session.fd >= 0) {
+        close(session.fd);
+        session.fd = -1;
+    }
+    stop_sync_timer(L);
+
+    int buffer = session.buffer;
+    connection_free(&session.conn);
+    free(session.incoming.text);
+    free(session.local_text);
+    free(session.sent_text);
+    free(session.server_text);
+    session = (struct sync_session){.fd = -1, .timer = -1};
+
+    if (buffer != 0) {
+        vim_command(L, "autocmd! VimSyncWrites BufWriteCmd");
+        if (editor_buffer_is_loaded(L, buffer)) {
+            push_vim_function(L, "call");
+            lua_pushliteral(L, "setbufvar");
+            lua_pushinteger(L, buffer);
+            lua_pushliteral(L, "&buftype");
+            lua_pushliteral(L, "");
+            lua_call(L, 4, 0);
+        }
+    }
+}
+
+static void disconnect_after_error(lua_State *L)
+{
+    char path[PATH_MAX];
+    bool pending = has_pending_text();
+    bool saved = pending && save_draft(session.local_text, path) == 0;
+    end_session(L);
+
+    if (pending) {
+        lua_getglobal(L, "print");
+        if (saved) {
+            lua_pushfstring(L, "VimSync recovery draft: %s", path);
+        } else {
+            lua_pushliteral(L, "Could not save a recovery draft. Write the buffer to a local file.");
+        }
+        lua_call(L, 1, 0);
+    }
+}
+
 static int run_sync_step(lua_State *L)
 {
     lua_pushcfunction(L, sync_once);
     if (lua_pcall(L, 0, 0, 0) != 0) {
-        stop_sync_timer(L);
+        disconnect_after_error(L);
         return -1;
     }
     return 0;
@@ -390,9 +441,6 @@ static int vimsync_status(lua_State *L)
     const char *status = "Disconnected";
     if (session.fd >= 0) {
         status = session.buffer == 0 ? "Waiting for file" : "Connected";
-        if (session.timer < 0) {
-            status = "Sync paused";
-        }
     }
     lua_pushstring(L, status);
     return 1;
@@ -417,8 +465,9 @@ static int vimsync_save(lua_State *L)
 
         int64_t remaining = deadline - current_time_ms();
         if (remaining <= 0) {
-            vimsync_disconnect(L);
-            return luaL_error(L, "Timed out waiting for SAVED. %s", lua_tostring(L, -1));
+            lua_pushliteral(L, "Timed out waiting for SAVED");
+            disconnect_after_error(L);
+            return lua_error(L);
         }
 
         struct pollfd socket = {.fd = session.fd, .events = POLLIN};
@@ -426,14 +475,16 @@ static int vimsync_save(lua_State *L)
             socket.events |= POLLOUT;
         }
         if (poll(&socket, 1, (int)remaining) < 0 && errno != EINTR) {
-            return luaL_error(L, "Could not wait for SAVED: %s", strerror(errno));
+            lua_pushfstring(L, "Could not wait for SAVED: %s", strerror(errno));
+            disconnect_after_error(L);
+            return lua_error(L);
         }
     }
 }
 
 static int vimsync_disconnect(lua_State *L)
 {
-    if (session.local_text != NULL && (session.dirty || session.sent_text != NULL)) {
+    if (has_pending_text()) {
         char path[PATH_MAX];
         if (save_draft(session.local_text, path) < 0) {
             return luaL_error(L, "Could not save a recovery draft: %s", strerror(errno));
@@ -443,22 +494,7 @@ static int vimsync_disconnect(lua_State *L)
         lua_pushliteral(L, "Disconnected");
     }
 
-    stop_sync_timer(L);
-    if (session.buffer != 0) {
-        char command[80];
-        snprintf(command, sizeof(command),
-                 "autocmd! VimSyncWrites BufWriteCmd <buffer=%d>", session.buffer);
-        vim_command(L, command);
-    }
-    if (session.fd >= 0) {
-        close(session.fd);
-    }
-    connection_free(&session.conn);
-    free(session.incoming.text);
-    free(session.local_text);
-    free(session.sent_text);
-    free(session.server_text);
-    session = (struct sync_session){.fd = -1, .timer = -1};
+    end_session(L);
     return 1;
 }
 
