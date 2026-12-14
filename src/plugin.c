@@ -1,39 +1,315 @@
 #include <errno.h>
 #include <lauxlib.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-// Local text, pending edit, and last server snapshot.
+#include "editor.h"
+#include "network.h"
+#include "protocol.h"
+
+#define OPEN_TIMEOUT_MS 5000
+#define SYNC_INTERVAL_MS 75
+#define SAVE_TIMEOUT_MS 2500
+
 static struct sync_session {
+    int fd;
+    int buffer;
+    int timer;
+    uint32_t revision;
+    struct connection conn;
+    struct message incoming;
+    // Local text, pending edit, and last server snapshot.
     char *local_text;
     char *sent_text;
     char *server_text;
     bool dirty;
-} session;
+} session = {.fd = -1, .timer = -1};
 
-static int write_draft_text(int fd, const char *text)
+static int save_draft(const char *text, char path[PATH_MAX]);
+
+static void push_vim_function(lua_State *L, const char *name)
 {
-    size_t remaining = strlen(text);
-    while (remaining > 0) {
-        ssize_t written = write(fd, text, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
+    lua_getglobal(L, "vim");
+    lua_getfield(L, -1, name);
+    lua_remove(L, -2);
+}
+
+static void vim_command(lua_State *L, const char *command)
+{
+    push_vim_function(L, "command");
+    lua_pushstring(L, command);
+    lua_call(L, 1, 0);
+}
+
+static void stop_sync_timer(lua_State *L)
+{
+    if (session.timer >= 0) {
+        push_vim_function(L, "call");
+        lua_pushliteral(L, "timer_stop");
+        lua_pushinteger(L, session.timer);
+        session.timer = -1;
+        lua_call(L, 2, 0);
+    }
+}
+
+static void refresh_local_text(lua_State *L)
+{
+    if (session.buffer != 0) {
+        char error[ERROR_SIZE];
+        char *text = editor_read_buffer(L, session.buffer, error);
+        if (text == NULL) {
+            luaL_error(L, "%s", error);
+            return;
         }
-        if (written == 0) {
-            errno = EIO;
-            return -1;
+        if (session.local_text != NULL && strcmp(text, session.local_text) == 0) {
+            free(text);
+            return;
         }
-        text += written;
-        remaining -= (size_t)written;
+
+        free(session.local_text);
+        session.local_text = text;
+        const char *known = session.sent_text != NULL ? session.sent_text : session.server_text;
+        session.dirty = strcmp(text, known) != 0;
+    }
+}
+
+static void send_local_edit(lua_State *L)
+{
+    if (session.dirty && session.sent_text == NULL) {
+        char *sent = strdup(session.local_text);
+        if (sent == NULL) {
+            luaL_error(L, "Could not copy the edit");
+            return;
+        }
+        size_t queued = session.conn.outgoing.length;
+        if (queue_message(&session.conn, MSG_EDIT, session.revision, sent) < 0) {
+            int queue_error = errno;
+            session.conn.outgoing.length = queued;
+            free(sent);
+            luaL_error(L, "Could not queue the edit: %s", strerror(queue_error));
+            return;
+        }
+        session.sent_text = sent;
+        session.dirty = false;
+    }
+
+    if (send_bytes(&session.conn, session.fd) < 0) {
+        luaL_error(L, "Could not send the edit: %s", strerror(errno));
+    }
+}
+
+static void open_shared_buffer(lua_State *L)
+{
+    vim_command(L, "noautocmd keepalt tabnew");
+    vim_command(L, "setlocal buftype=acwrite bufhidden=hide noswapfile nomodeline nofixendofline");
+    push_vim_function(L, "call");
+    lua_pushliteral(L, "bufnr");
+    lua_pushliteral(L, "%");
+    lua_call(L, 2, 1);
+    session.buffer = (int)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    char command[128];
+    snprintf(command, sizeof(command), "silent noautocmd file vimsync://buffer/%d", session.buffer);
+    vim_command(L, command);
+    snprintf(command, sizeof(command),
+             "autocmd VimSyncWrites BufWriteCmd <buffer=%d> lua VimSync.save(%d)",
+             session.buffer, session.buffer);
+    vim_command(L, command);
+}
+
+static void mark_buffer_saved(lua_State *L)
+{
+    push_vim_function(L, "call");
+    lua_pushliteral(L, "setbufvar");
+    lua_pushinteger(L, session.buffer);
+    lua_pushliteral(L, "&modified");
+    lua_pushinteger(L, 0);
+    lua_call(L, 4, 0);
+}
+
+static void show_server_text(lua_State *L, const char *text)
+{
+    if (session.local_text == NULL || strcmp(session.local_text, text) != 0) {
+        editor_replace_buffer(L, session.buffer, text);
+        char *local = strdup(text);
+        if (local == NULL) {
+            luaL_error(L, "Could not copy the server snapshot");
+            return;
+        }
+        free(session.local_text);
+        session.local_text = local;
+    } else {
+        mark_buffer_saved(L);
+    }
+    session.dirty = false;
+}
+
+static void draft_replaced_text(lua_State *L, const char *text)
+{
+    if ((session.dirty || session.sent_text != NULL) &&
+        strcmp(session.local_text, text) != 0 &&
+        strcmp(session.local_text, session.server_text) != 0) {
+        char path[PATH_MAX];
+        if (save_draft(session.local_text, path) < 0) {
+            luaL_error(L, "Could not save a recovery draft: %s", strerror(errno));
+            return;
+        }
+        lua_getglobal(L, "print");
+        lua_pushfstring(L, "VimSync recovery draft: %s", path);
+        lua_call(L, 1, 0);
+    }
+}
+
+static void handle_server_reply(lua_State *L, struct message *message)
+{
+    if (message->type == MSG_FAILURE) {
+        luaL_error(L, "%s", message->text);
+        return;
+    }
+    if ((message->type != MSG_STATE && message->type != MSG_SAVED) ||
+        message->revision == 0 || message->revision < session.revision ||
+        !is_valid_text(message->text, message->length)) {
+        luaL_error(L, "Invalid server snapshot");
+        return;
+    }
+
+    if (message->type == MSG_SAVED) {
+        if (session.sent_text == NULL || strcmp(session.sent_text, message->text) != 0) {
+            luaL_error(L, "Save acknowledgement does not match the edit");
+            return;
+        }
+        if (!session.dirty) {
+            show_server_text(L, message->text);
+        }
+        free(session.sent_text);
+        session.sent_text = NULL;
+    } else {
+        if (session.buffer == 0) {
+            open_shared_buffer(L);
+        } else {
+            draft_replaced_text(L, message->text);
+        }
+        show_server_text(L, message->text);
+    }
+
+    session.revision = message->revision;
+    free(session.server_text);
+    session.server_text = message->text;
+    message->text = NULL;
+}
+
+static void receive_server_replies(lua_State *L)
+{
+    if (receive_bytes(&session.conn, session.fd) < 0) {
+        luaL_error(L, "Could not receive server replies: %s", strerror(errno));
+        return;
+    }
+    int result;
+    while ((result = next_message(&session.conn, &session.incoming)) > 0) {
+        handle_server_reply(L, &session.incoming);
+    }
+    if (result < 0) {
+        luaL_error(L, "Could not read server reply: %s", strerror(errno));
+    }
+}
+
+static int sync_once(lua_State *L)
+{
+    refresh_local_text(L);
+    receive_server_replies(L);
+    send_local_edit(L);
+    return 0;
+}
+
+static bool has_pending_text(void)
+{
+    return session.local_text != NULL && (session.dirty || session.sent_text != NULL);
+}
+
+static void end_session(lua_State *L)
+{
+    if (session.fd >= 0) {
+        close(session.fd);
+        session.fd = -1;
+    }
+    stop_sync_timer(L);
+
+    int buffer = session.buffer;
+    connection_free(&session.conn);
+    free(session.incoming.text);
+    free(session.local_text);
+    free(session.sent_text);
+    free(session.server_text);
+    session = (struct sync_session){.fd = -1, .timer = -1};
+
+    if (buffer != 0) {
+        vim_command(L, "autocmd! VimSyncWrites BufWriteCmd");
+        if (editor_buffer_is_loaded(L, buffer)) {
+            push_vim_function(L, "call");
+            lua_pushliteral(L, "setbufvar");
+            lua_pushinteger(L, buffer);
+            lua_pushliteral(L, "&buftype");
+            lua_pushliteral(L, "");
+            lua_call(L, 4, 0);
+        }
+    }
+}
+
+static void disconnect_after_error(lua_State *L)
+{
+    char path[PATH_MAX];
+    bool pending = has_pending_text();
+    bool saved = pending && save_draft(session.local_text, path) == 0;
+    end_session(L);
+
+    if (pending) {
+        lua_getglobal(L, "print");
+        if (saved) {
+            lua_pushfstring(L, "VimSync recovery draft: %s", path);
+        } else {
+            lua_pushliteral(L, "Could not save a recovery draft. Write the buffer to a local file.");
+        }
+        lua_call(L, 1, 0);
+    }
+}
+
+static int run_sync_step(lua_State *L)
+{
+    lua_pushcfunction(L, sync_once);
+    if (lua_pcall(L, 0, 0, 0) != 0) {
+        disconnect_after_error(L);
+        return -1;
     }
     return 0;
+}
+
+static int on_sync_timer(lua_State *L)
+{
+    if (session.fd >= 0 && run_sync_step(L) < 0) {
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int start_sync_timer(lua_State *L)
+{
+    push_vim_function(L, "call");
+    lua_pushliteral(L, "timer_start");
+    lua_pushinteger(L, SYNC_INTERVAL_MS);
+    lua_pushcfunction(L, on_sync_timer);
+
+    push_vim_function(L, "dict");
+    lua_newtable(L);
+    lua_pushinteger(L, -1);
+    lua_setfield(L, -2, "repeat");
+    lua_call(L, 1, 1);
+    lua_call(L, 4, 1);
+    return 1;
 }
 
 static int save_draft(const char *text, char path[PATH_MAX])
@@ -54,8 +330,8 @@ static int save_draft(const char *text, char path[PATH_MAX])
     }
 
     int error = 0;
-    if (write_draft_text(fd, text) < 0 || fsync(fd) < 0) {
-        error = errno;
+    if (write_all(fd, text, strlen(text)) < 0 || fsync(fd) < 0) {
+        error = errno != 0 ? errno : EIO;
     }
     if (close(fd) < 0 && error == 0) {
         error = errno;
@@ -68,22 +344,147 @@ static int save_draft(const char *text, char path[PATH_MAX])
     return 0;
 }
 
+static int wait_for_open_socket(int fd, int64_t deadline)
+{
+    struct pollfd socket = {.fd = fd, .events = POLLOUT};
+    for (;;) {
+        int64_t remaining = deadline - current_time_ms();
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+
+        int ready = poll(&socket, 1, (int)remaining);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready <= 0) {
+            if (ready == 0) {
+                errno = ETIMEDOUT;
+            }
+            return -1;
+        }
+        if (socket.revents & POLLOUT) {
+            return 0;
+        }
+        if (finish_connecting(fd) == 0) {
+            errno = ECONNRESET;
+        }
+        return -1;
+    }
+}
+
+static int send_open_request(int fd, const char *path)
+{
+    struct connection conn = {0};
+    int result = queue_message(&conn, MSG_OPEN, 0, path);
+    int64_t deadline = current_time_ms() + OPEN_TIMEOUT_MS;
+    if (result == 0 &&
+        (wait_for_open_socket(fd, deadline) < 0 || finish_connecting(fd) < 0)) {
+        result = -1;
+    }
+    while (result == 0 && conn.outgoing.length > 0) {
+        result = send_bytes(&conn, fd);
+        if (result == 0 && conn.outgoing.length > 0) {
+            result = wait_for_open_socket(fd, deadline);
+        }
+    }
+
+    int error = errno;
+    connection_free(&conn);
+    errno = error;
+    return result;
+}
+
 static int vimsync_connect(lua_State *L)
 {
-    luaL_checkstring(L, 1);
-    lua_pushliteral(L, "Connecting is not available yet");
+    const char *target = luaL_checkstring(L, 1);
+    if (session.fd >= 0) {
+        return luaL_error(L, "Use :VimSyncDisconnect before joining another file");
+    }
+
+    struct address address;
+    if (parse_address(target, &address) < 0) {
+        return luaL_error(L, "Use IP:/absolute/server/path or IP:port:/absolute/server/path");
+    }
+
+    int fd = connect_to_server(address.host, address.port);
+    if (fd < 0) {
+        return luaL_error(L, "Connect: %s", strerror(errno));
+    }
+    if (send_open_request(fd, address.path) < 0) {
+        int error = errno;
+        close(fd);
+        return luaL_error(L, "Open request: %s", strerror(error));
+    }
+
+    lua_pushcfunction(L, start_sync_timer);
+    if (lua_pcall(L, 0, 1, 0) != 0) {
+        close(fd);
+        return lua_error(L);
+    }
+    int timer = (int)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    if (timer <= 0) {
+        close(fd);
+        return luaL_error(L, "Could not start the sync timer");
+    }
+
+    session.fd = fd;
+    session.timer = timer;
+    lua_pushliteral(L, "Requested file from server");
     return 1;
 }
 
 static int vimsync_status(lua_State *L)
 {
-    lua_pushliteral(L, "Disconnected");
+    const char *status = "Disconnected";
+    if (session.fd >= 0) {
+        status = session.buffer == 0 ? "Waiting for file" : "Connected";
+    }
+    lua_pushstring(L, status);
     return 1;
+}
+
+static int vimsync_save(lua_State *L)
+{
+    int buffer = (int)luaL_checkinteger(L, 1);
+    if (session.fd < 0 || session.timer < 0 || buffer != session.buffer) {
+        return luaL_error(L, "Shared buffer is not connected");
+    }
+
+    int64_t deadline = current_time_ms() + SAVE_TIMEOUT_MS;
+    for (;;) {
+        if (run_sync_step(L) < 0) {
+            return lua_error(L);
+        }
+        if (!session.dirty && session.sent_text == NULL) {
+            mark_buffer_saved(L);
+            return 0;
+        }
+
+        int64_t remaining = deadline - current_time_ms();
+        if (remaining <= 0) {
+            lua_pushliteral(L, "Timed out waiting for SAVED");
+            disconnect_after_error(L);
+            return lua_error(L);
+        }
+
+        struct pollfd socket = {.fd = session.fd, .events = POLLIN};
+        if (session.conn.outgoing.length > 0) {
+            socket.events |= POLLOUT;
+        }
+        if (poll(&socket, 1, (int)remaining) < 0 && errno != EINTR) {
+            lua_pushfstring(L, "Could not wait for SAVED: %s", strerror(errno));
+            disconnect_after_error(L);
+            return lua_error(L);
+        }
+    }
 }
 
 static int vimsync_disconnect(lua_State *L)
 {
-    if (session.local_text != NULL && (session.dirty || session.sent_text != NULL)) {
+    if (has_pending_text()) {
         char path[PATH_MAX];
         if (save_draft(session.local_text, path) < 0) {
             return luaL_error(L, "Could not save a recovery draft: %s", strerror(errno));
@@ -93,20 +494,8 @@ static int vimsync_disconnect(lua_State *L)
         lua_pushliteral(L, "Disconnected");
     }
 
-    free(session.local_text);
-    free(session.sent_text);
-    free(session.server_text);
-    session = (struct sync_session){0};
+    end_session(L);
     return 1;
-}
-
-static void vim_command(lua_State *L, const char *command)
-{
-    lua_getglobal(L, "vim");
-    lua_getfield(L, -1, "command");
-    lua_remove(L, -2);
-    lua_pushstring(L, command);
-    lua_call(L, 1, 0);
 }
 
 int luaopen_vimsync(lua_State *L)
@@ -114,6 +503,7 @@ int luaopen_vimsync(lua_State *L)
     static const luaL_Reg functions[] = {
         {"connect", vimsync_connect},
         {"status", vimsync_status},
+        {"save", vimsync_save},
         {"disconnect", vimsync_disconnect},
         {NULL, NULL}
     };
@@ -126,6 +516,8 @@ int luaopen_vimsync(lua_State *L)
     lua_pushvalue(L, -1);
     lua_setglobal(L, "VimSync");
 
+    vim_command(L, "augroup VimSyncWrites");
+    vim_command(L, "augroup END");
     vim_command(L, "command! -nargs=1 VimSync echo luaeval('VimSync.connect(_A)', <q-args>)");
     vim_command(L, "command! VimSyncStatus echo luaeval('VimSync.status()')");
     vim_command(L, "command! VimSyncDisconnect echo luaeval('VimSync.disconnect()')");
