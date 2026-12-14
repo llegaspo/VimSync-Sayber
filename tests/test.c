@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <limits.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -579,22 +580,35 @@ static void test_document(void)
     puts("All document checks passed.");
 }
 
-static pid_t start_vim(const char *vim, const char *home, const char *probe,
+static pid_t start_vim(const char *launcher, const char *home, const char *probe,
                        int *terminal)
 {
     struct winsize size = {.ws_row = 24, .ws_col = 80};
     pid_t child = forkpty(terminal, NULL, NULL, &size);
     if (child == 0) {
+        const char *path = getenv("PATH");
+        if (path == NULL) {
+            path = "/usr/bin:/bin";
+        }
+        size_t length = strlen(home) + strlen(path) + 2;
+        char *test_path = malloc(length);
+        if (test_path == NULL) {
+            _exit(126);
+        }
+        snprintf(test_path, length, "%s:%s", home, path);
+        int path_result = setenv("PATH", test_path, 1);
+        free(test_path);
+
         // Keep Vim's personal settings and cache inside the test directory.
-        if (setenv("TERM", "xterm", 1) < 0 ||
-            setenv("VIMINIT", "set nomore shortmess+=I", 1) < 0 ||
+        if (path_result < 0 || setenv("TERM", "xterm", 1) < 0 ||
+            setenv("VIMINIT", "set nomore shortmess+=I viminfofile=NONE", 1) < 0 ||
             setenv("HOME", home, 1) < 0 ||
             setenv("XDG_CONFIG_HOME", home, 1) < 0 ||
             setenv("XDG_CACHE_HOME", home, 1) < 0 ||
-            setenv("VS_TEST_PROBE", probe, 1) < 0) {
+            setenv("VS_TEST_PROBE", probe, 1) < 0 || chdir(home) < 0) {
             _exit(126);
         }
-        execlp(vim, vim, "-i", "NONE", (char *)NULL);
+        execl(launcher, launcher, (char *)NULL);
         _exit(127);
     }
     return child;
@@ -661,7 +675,7 @@ static int type_keys(int terminal, const char *keys)
 
 static int wait_for_probe(int terminal, const char *probe)
 {
-    const char expected[] = "hello from VimSync";
+    const char expected[] = "Disconnected\nhello from VimSync";
     struct pollfd output = {.fd = terminal, .events = POLLIN};
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
 
@@ -705,7 +719,9 @@ static int test_vim_buffer(int terminal, const char *probe)
 
     // Escape leaves Insert mode, and carriage return runs each command.
     const char keys[] = "ihello from VimSync\033"
-                        ":call writefile(getline(1, '$'), $VS_TEST_PROBE, 'b')\r"
+                        ":let status = exists(':VimSync') == 2 ? "
+                        "luaeval('VimSync.status()') : 'Plugin missing'\r"
+                        ":call writefile([status] + getline(1, '$'), $VS_TEST_PROBE, 'b')\r"
                         ":qa!\r";
     if (type_keys(terminal, keys) != 0) {
         return 1;
@@ -879,8 +895,15 @@ static void test_server(const char *program)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s vim vimsync-server\n", argv[0]);
+    if (argc != 4) {
+        fprintf(stderr, "Usage: %s vim vimsync-server vimsync\n", argv[0]);
+        return 1;
+    }
+
+    char vim[PATH_MAX];
+    char launcher[PATH_MAX];
+    if (realpath(argv[1], vim) == NULL || realpath(argv[3], launcher) == NULL) {
+        perror("resolve Vim and launcher");
         return 1;
     }
 
@@ -900,18 +923,25 @@ int main(int argc, char **argv)
 
     char probe[sizeof(home) + sizeof("/probe") - 1];
     snprintf(probe, sizeof(probe), "%s/probe", home);
+    char vim_link[sizeof(home) + sizeof("/vim") - 1];
+    snprintf(vim_link, sizeof(vim_link), "%s/vim", home);
 
     int result = 1;
-    int terminal;
-    pid_t child = start_vim(argv[1], home, probe, &terminal);
-    if (child < 0) {
-        perror("forkpty");
+    // The launcher looks up vim on PATH, so point it at the build's VIM_BIN.
+    if (symlink(vim, vim_link) < 0) {
+        perror("link test Vim");
     } else {
-        result = test_vim_buffer(terminal, probe);
-        if (wait_for_child(child, terminal, "Vim") != 0) {
-            result = 1;
+        int terminal;
+        pid_t child = start_vim(launcher, home, probe, &terminal);
+        if (child < 0) {
+            perror("forkpty");
+        } else {
+            result = test_vim_buffer(terminal, probe);
+            if (wait_for_child(child, terminal, "Vim") != 0) {
+                result = 1;
+            }
+            close(terminal);
         }
-        close(terminal);
     }
 
     if (nftw(home, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) < 0) {
@@ -920,7 +950,7 @@ int main(int argc, char **argv)
     }
 
     if (result == 0) {
-        puts("PASS typed into Vim and read the buffer through a probe file");
+        puts("PASS launcher loaded the plugin and the Vim buffer probe passed");
     }
     return result;
 }
