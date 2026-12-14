@@ -43,7 +43,7 @@ $(BUILD)/%.o: %.c
 	@mkdir -p "$(@D)"
 	$(COMPILE) -c "$<" -o "$@"
 
-$(BUILD)/src/document.o: src/document.h
+$(BUILD)/src/document.o $(BUILD)/tests/test.o: src/document.h $(WIRE_HEADERS)
 
 $(BUILD)/vimsync: src/launcher.c $(WIRE_SOURCES) $(WIRE_HEADERS)
 	@mkdir -p "$(@D)"
@@ -58,9 +58,9 @@ $(PLUGIN): $(PLUGIN_SOURCES) src/editor.h $(WIRE_HEADERS) | check-lua
 	$(COMPILE) -fPIC -shared $(LUA_CFLAGS) $(LDFLAGS) -o "$@" $(PLUGIN_SOURCES) $(LUA_LIBS) $(LDLIBS)
 
 test: all $(BUILD)/test-suite
-	"$(BUILD)/test-suite" "$(VIM_BIN)"
+	"$(BUILD)/test-suite" "$(VIM_BIN)" "$(BUILD)/vimsync-server"
 
-$(BUILD)/tests/test.o $(WIRE_OBJECTS): $(WIRE_HEADERS)
+$(WIRE_OBJECTS): $(WIRE_HEADERS)
 
-$(BUILD)/test-suite: $(BUILD)/tests/test.o $(WIRE_OBJECTS)
+$(BUILD)/test-suite: $(BUILD)/tests/test.o $(BUILD)/src/document.o $(WIRE_OBJECTS)
 	$(CC) $(LDFLAGS) -o "$@" $^ -lutil $(LDLIBS)
