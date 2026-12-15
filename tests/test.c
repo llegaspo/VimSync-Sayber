@@ -830,8 +830,7 @@ static void send_message(struct test_client *client, enum message_type type,
     }
 }
 
-static void expect_server_message(struct test_client *client, enum message_type type,
-                                  uint32_t revision, const char *text)
+static struct message read_server_message(struct test_client *client)
 {
     struct message message;
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
@@ -842,6 +841,13 @@ static void expect_server_message(struct test_client *client, enum message_type 
         result = next_message(&client->conn, &message);
     }
     CHECK(result == 1);
+    return message;
+}
+
+static void expect_server_message(struct test_client *client, enum message_type type,
+                                  uint32_t revision, const char *text)
+{
+    struct message message = read_server_message(client);
     if (message.type != type || message.revision != revision || strcmp(message.text, text) != 0) {
         fprintf(stderr, "Expected type %d at revision %u with text <%s>, "
                         "got type %d at revision %u with text <%s>.\n",
@@ -1083,6 +1089,45 @@ static void test_disconnect_with_pending_edit(const char *vim, const char *launc
     puts("PASS disconnect keeps an edit that has not been acknowledged");
 }
 
+static void test_simultaneous_edits(struct test_client *observer, const char *path,
+                                    uint32_t revision)
+{
+    const char first[] = "writer a\n";
+    const char second[] = "writer b\n";
+    send_message(observer, MSG_EDIT, revision, "ready\n");
+    revision++;
+    expect_server_message(observer, MSG_SAVED, revision, "ready\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nready");
+    expect_sync_buffer(&sync_editors[1], "Connected\nunix\n1\nready");
+    CHECK(kill(server_pid, SIGSTOP) == 0);
+    int status;
+    CHECK(waitpid(server_pid, &status, WUNTRACED) == server_pid && WIFSTOPPED(status));
+
+    CHECK(type_keys(sync_editors[0].output.fd,
+                    ":call setline(1, 'writer a')\r") == 0);
+    CHECK(type_keys(sync_editors[1].output.fd,
+                    ":call setline(1, 'writer b')\r") == 0);
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nwriter a");
+    expect_sync_buffer(&sync_editors[1], "Connected\nunix\n1\nwriter b");
+    struct pollfd ready = {.fd = observer->fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 300) == 0);
+    CHECK(kill(server_pid, SIGCONT) == 0);
+
+    struct message earlier = read_server_message(observer);
+    struct message later = read_server_message(observer);
+    bool first_won = strcmp(later.text, first) == 0;
+    check_message(&earlier, MSG_STATE, revision + 1, first_won ? second : first);
+    check_message(&later, MSG_STATE, revision + 2, first_won ? first : second);
+    CHECK(file_equals(path, later.text));
+    char history[sizeof(server_root) + sizeof("/.vimsync-history/sync.txt")];
+    snprintf(history, sizeof(history), "%s/.vimsync-history/sync.txt", server_root);
+    CHECK(count_conflicts(history, earlier.text) > 0 ||
+          has_recovery_draft(first_won ? 'b' : 'a', earlier.text));
+    free(earlier.text);
+    free(later.text);
+    puts("PASS simultaneous edits remain recoverable");
+}
+
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
 {
     const char original[] = "seed\r\nmiddle\r\nlast";
@@ -1144,6 +1189,7 @@ static void test_two_vims(const char *server, const char *vim, const char *launc
         CHECK(file_equals(path, fixtures[i].edited));
     }
 
+    test_simultaneous_edits(&observer, path, revision);
     stop_sync_editor(first);
     stop_sync_editor(second);
     close_test_client(&observer);
