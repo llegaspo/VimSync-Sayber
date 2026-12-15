@@ -118,20 +118,19 @@ starts from the same three lines.
    because each Vim waits at most that long for the server to answer an edit
    before it disconnects.
 4. **Nothing is lost.** The Vim whose change stayed in the file prints
-   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, because the other
-   change reached it before its own edit was saved. The other Vim's change is
-   in a conflict copy on the server laptop.
+   `VimSync recovery draft: /tmp/vimsync-draft-...` at the bottom, because
+   the other change reached it before its own edit was saved. The draft keeps
+   that Vim's text. The other Vim's change is in a conflict copy on the server
+   laptop, next to `previous`, the text before the last save.
 
    ```sh
    ls ~/course-share/.vimsync-history/notes.txt/
    cat ~/course-share/.vimsync-history/notes.txt/conflict-*
    ```
 
-5. **Status.** Run `:VimSyncStatus` in each Vim. It prints the address, the
-   current revision and whether the last edit is saved, for example
-   `192.168.1.123:/home/user/course-share/notes.txt | revision 5 | synced`.
-   Both Vims show the same revision. The Vim from step 4 also ends the line
-   with `| recovery /tmp/vimsync-draft-...`.
+5. **Status.** Run `:VimSyncStatus` in each Vim. Both print `Connected`,
+   and both show the same text, so the conflict is over and the editors are
+   still in sync.
 6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab.
    Vim stays open with an empty tab, so run `:qa` to exit it. Press Ctrl-C in
    the server's terminal to stop the server, and run
