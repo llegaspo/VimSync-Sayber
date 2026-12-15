@@ -140,22 +140,23 @@ starts from the same three lines.
 
 These are the messages we saw while testing the steps above, what caused each
 one, and how to fix it. Vim prints its messages at the bottom of the screen.
+When the launcher cannot connect, Vim first prints `Error detected while
+processing command line` and asks you to press Enter.
 
-- `VimSync: Disconnected: Connection: Connection refused` in Vim. Nothing is
+- `Open request: Connection refused` in Vim. Nothing is
   listening on that address and port. The usual cause is a server started
   without `-b`, which listens only on `127.0.0.1` and prints
   `VimSync listening on 127.0.0.1 port 4545`. Restart it with `-b` and the
   server laptop's LAN address, or `-b 0.0.0.0`. Also check that the address
   and port typed in Vim match the ones the server printed.
-- `VimSync: Disconnected: Timed out waiting for the server` in Vim, about five
-  seconds after starting. The address is reachable, but nothing answers. A
+- `Open request: Connection timed out` in Vim, about five seconds after
+  starting. The address is reachable, but nothing answers. A
   firewall on the server laptop is dropping the connection; allow the port as
   in step 4.
-- `VimSync: Disconnected: Open file: No such file or directory` in Vim. The
+- `Open file: No such file or directory` in Vim. The
   folder is right but the file name is not. Copy the path printed by
   `realpath` in step 2.
-- `VimSync: Disconnected: Use an absolute server file path inside the shared
-  directory` in Vim. The path is outside the folder given to the server.
+- `Choose an absolute file path inside the shared folder` in Vim. The path is outside the folder given to the server.
   Shared files must be inside that folder.
 - `vimsync: "...:~/notes.txt" is not a valid address.` from the launcher. The
   path must start with `/`. Write the full path from step 2 instead of `~`.
