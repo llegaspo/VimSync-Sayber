@@ -20,17 +20,22 @@ the launcher starts Vim with the plugin loaded. The source files are
 
 ### Setting up a clean checkout
 
-On Ubuntu 24.04, install the compiler, Make, and Vim with Lua support.
+On Ubuntu 24.04, install the compiler, Make, Vim with Lua support, and the
+Lua headers that the plugin is built against.
 
 ```sh
-sudo apt install build-essential vim-nox
+sudo apt install build-essential vim-nox pkg-config liblua5.1-0-dev
 ```
 
 - Vim must use UTF-8. If the terminal has no UTF-8 locale (`echo $LANG` prints
   nothing or `C`), Vim starts in `latin1` and refuses to connect with "Set the
   editor encoding to utf-8 before connecting". Set `LANG=C.UTF-8` first, or
   add `set encoding=utf-8` to your `~/.vimrc`.
-- Vim needs `+lua`. On Debian and Ubuntu, `vim-nox` embeds LuaJIT.
+- Vim needs `+lua`. On Ubuntu 24.04, `vim-nox` embeds Lua 5.1, so `make`
+  needs `pkg-config` and `liblua5.1-0-dev`. Without them it stops with
+  "Install pkg-config and the lua5.1 development files". If your Vim embeds
+  LuaJIT instead (`vim --version` lists `-lluajit-5.1`), install
+  `libluajit-5.1-dev`.
 - Addresses use a numeric IP, not a host name: `127.0.0.1:/path` works, while
   `localhost:/path` is accepted by the launcher but fails to connect.
 
