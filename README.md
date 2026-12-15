@@ -5,11 +5,39 @@ Each Vim connects to a TCP server to share changes to a document.
 
 ## Server and files on disk
 
-The server handles client connections, saves document changes, and keeps recovery
-copies. The planned source files are `src/server.c`, `src/server.h`,
-`src/server_main.c`, `src/document.c`, and `src/document.h`.
+The server uses `poll()` to handle up to **32 connected clients**. A 33rd client
+receives `FAILURE: Server is full` before its connection closes. Each client opens
+one file. See [server.c](src/server.c) and [document.c](src/document.c).
 
-Tests will cover saving an empty document and reopening it after a server restart.
+- Files must already exist and contain at most **256 KiB (262144 bytes)** of UTF-8
+  text. Empty files and files without a final newline are supported. Line endings
+  must be consistently LF or CRLF; NUL bytes, invalid UTF-8 and bare CR are refused.
+- Paths must be absolute, inside the shared folder, and at most 4095 bytes long.
+  Subfolders are supported. Empty path components, `.` and `..`, tabs and line
+  breaks in names are refused.
+- Symlinks, including folders in the path, hard links, directories, pipes and
+  other nonregular files are refused. Any path component beginning with
+  `.vimsync-` is reserved, including the history folder and temporary files.
+
+Before a changed save, the server checks that another program has not changed the
+file. Changed saves to read-only files are refused. It writes a temporary file in
+the same folder, keeps the file's read, write and execute permissions, calls
+`fsync()`, renames it over the shared file, then calls `fsync()` on the folder.
+Only then does the writer receive `SAVED`; other clients sharing the file receive
+`STATE`.
+
+Recovery copies are stored beside each file in `.vimsync-history/<name>/`:
+
+- `previous` receives the current text before a changed edit is saved. The next
+  changed save replaces this copy.
+- A separate `conflict-*` copy also keeps that text when an edit based on an older
+  revision replaces it. The incoming edit becomes the whole file, even if the two
+  clients edited different lines. Later saves do not replace these conflict copies.
+
+Identical text adds no history. Empty saves leave a zero-byte file, with the old
+text in `previous`. The saved file and history copies survive a server restart.
+When the server is full, a message is rejected or an outgoing queue fills, it logs
+the client socket number and reason to standard error.
 
 ## Wire, launcher and setup
 
