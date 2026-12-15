@@ -772,7 +772,7 @@ static void cleanup_sync_test(void)
     }
 }
 
-static void start_server(const char *program, char port[6])
+static void start_server_with_log(const char *program, char port[6], int log_fd)
 {
     int output[2];
     CHECK(pipe(output) == 0);
@@ -785,6 +785,14 @@ static void start_server(const char *program, char port[6])
         }
         if (output[1] != STDOUT_FILENO) {
             close(output[1]);
+        }
+        if (log_fd >= 0) {
+            if (dup2(log_fd, STDERR_FILENO) < 0) {
+                _exit(126);
+            }
+            if (log_fd != STDERR_FILENO) {
+                close(log_fd);
+            }
         }
         // Let the OS choose a free port so concurrent tests do not clash.
         execl(program, program, "-b", "127.0.0.1", "-p", "0", server_root,
@@ -804,6 +812,11 @@ static void start_server(const char *program, char port[6])
     CHECK(sscanf(line, "VimSync listening on 127.0.0.1 port %u", &bound_port) == 1);
     CHECK(bound_port > 0 && bound_port <= 65535);
     snprintf(port, 6, "%u", bound_port);
+}
+
+static void start_server(const char *program, char port[6])
+{
+    start_server_with_log(program, port, -1);
 }
 
 static void stop_server(void)
@@ -973,6 +986,88 @@ static void test_empty_save_restart(const char *program)
     puts("PASS empty save and previous text survive a server restart");
 }
 
+static void test_client_drop_logs(const char *program)
+{
+    char path[sizeof(server_root) + sizeof("/drops.txt")];
+    snprintf(path, sizeof(path), "%s/drops.txt", server_root);
+    write_file(path, "start\n", strlen("start\n"));
+    char log_path[sizeof(server_root) + sizeof("/drops.log")];
+    snprintf(log_path, sizeof(log_path), "%s/drops.log", server_root);
+    int log_fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(log_fd >= 0);
+
+    char port[6];
+    start_server_with_log(program, port, log_fd);
+    struct test_client clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i] = open_shared_file(port, path, "start\n");
+    }
+    struct test_client extra = {.fd = connect_to_server("127.0.0.1", port)};
+    CHECK(extra.fd >= 0);
+    wait_for_fd(extra.fd, POLLOUT, current_time_ms() + TIMEOUT_MS);
+    CHECK(finish_connecting(extra.fd) == 0);
+    expect_server_message(&extra, MSG_FAILURE, 0, "Server is full");
+    close_test_client(&extra);
+    send_message(&clients[0], MSG_STATE, 1, "bad");
+    expect_server_message(&clients[0], MSG_FAILURE, 0, "Invalid edit, revision or text");
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_test_client(&clients[i]);
+    }
+    stop_server();
+
+    start_server_with_log(program, port, log_fd);
+    struct test_client writer = open_shared_file(port, path, "start\n");
+    struct test_client slow = open_shared_file(port, path, "start\n");
+    int receive_size = 1024;
+    CHECK(setsockopt(slow.fd, SOL_SOCKET, SO_RCVBUF, &receive_size, sizeof(receive_size)) == 0);
+    char *text = malloc(MAX_TEXT_SIZE + 1);
+    CHECK(text != NULL);
+    memset(text, 'x', MAX_TEXT_SIZE);
+    text[MAX_TEXT_SIZE] = '\0';
+    for (uint32_t revision = 1; revision <= 64; revision++) {
+        if (revision % 2 == 0) {
+            text[0] = 'y';
+        } else {
+            text[0] = 'x';
+        }
+        send_message(&writer, MSG_EDIT, revision, text);
+        expect_server_message(&writer, MSG_SAVED, revision + 1, text);
+    }
+    free(text);
+    close_test_client(&writer);
+    close_test_client(&slow);
+    stop_server();
+
+    CHECK(lseek(log_fd, 0, SEEK_SET) == 0);
+    FILE *log = fdopen(log_fd, "r");
+    CHECK(log != NULL);
+    int full_count = 0;
+    int bad_count = 0;
+    int slow_count = 0;
+    char line[ERROR_SIZE + 64];
+    while (fgets(line, sizeof(line), log) != NULL) {
+        int client_fd;
+        char reason[ERROR_SIZE];
+        CHECK(sscanf(line, "Dropped client fd %d: %255[^\n]", &client_fd, reason) == 2);
+        CHECK(client_fd >= 0);
+        if (strcmp(reason, "Server is full") == 0) {
+            full_count++;
+        } else if (strcmp(reason, "Invalid edit, revision or text") == 0) {
+            bad_count++;
+        } else if (strcmp(reason, "Too slow to read") == 0) {
+            slow_count++;
+        } else {
+            CHECK(0);
+        }
+    }
+    CHECK(!ferror(log));
+    CHECK(fclose(log) == 0);
+    CHECK(full_count == 1);
+    CHECK(bad_count == 1);
+    CHECK(slow_count == 1);
+    puts("PASS dropped clients are logged once with their socket and reason");
+}
+
 static void start_sync_editor(unsigned index, const char *vim, const char *launcher,
                               const char *address)
 {
@@ -1116,6 +1211,7 @@ int main(int argc, char **argv)
     test_server(argv[2]);
     test_full_server(argv[2]);
     test_empty_save_restart(argv[2]);
+    test_client_drop_logs(argv[2]);
     test_two_vims(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
