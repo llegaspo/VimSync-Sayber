@@ -1066,6 +1066,23 @@ static void test_empty_write(const char *vim, const char *launcher)
     puts("PASS deleting all lines saves zero bytes and typing keeps the final newline");
 }
 
+static void test_disconnect_with_pending_edit(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
+    CHECK(type_keys(editor->output.fd, ":call setline(1, 'pending edit')\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "pending edit\n");
+
+    CHECK(type_keys(editor->output.fd, ":VimSyncDisconnect\r") == 0);
+    wait_for_fd(client.fd, POLLIN, current_time_ms() + TIMEOUT_MS);
+    char byte;
+    CHECK(recv(client.fd, &byte, 1, 0) == 0);
+    expect_sync_buffer(editor, "Disconnected\nunix\n1\npending edit");
+    CHECK(has_recovery_draft('a', "pending edit\n"));
+    stop_fake_server(&client);
+    puts("PASS disconnect keeps an edit that has not been acknowledged");
+}
+
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
 {
     const char original[] = "seed\r\nmiddle\r\nlast";
@@ -1161,6 +1178,7 @@ int main(int argc, char **argv)
     test_empty_write(vim, launcher);
     test_slow_write(vim, launcher);
     test_write_timeout(vim, launcher);
+    test_disconnect_with_pending_edit(vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
