@@ -32,6 +32,11 @@ int server_add_client(struct server *server, int fd)
             return 0;
         }
     }
+    struct connection conn = {0};
+    if (queue_message(&conn, MSG_FAILURE, 0, "Server is full") == 0) {
+        send_bytes(&conn, fd);
+    }
+    connection_free(&conn);
     close(fd);
     errno = ENOSPC;
     return -1;
