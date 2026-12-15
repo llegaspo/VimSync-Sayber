@@ -1005,6 +1005,46 @@ static void test_slow_write(const char *vim, const char *launcher)
     puts("PASS write accepts SAVED after three seconds");
 }
 
+static int has_recovery_draft(char editor, const char *expected)
+{
+    char home[sizeof(server_root) + sizeof("/vim-a")];
+    snprintf(home, sizeof(home), "%s/vim-%c", server_root, editor);
+    DIR *folder = opendir(home);
+    CHECK(folder != NULL);
+    int found = 0;
+    const struct dirent *entry;
+    while ((entry = readdir(folder)) != NULL) {
+        if (strncmp(entry->d_name, "vimsync-draft-", sizeof("vimsync-draft-") - 1) == 0) {
+            char path[PATH_MAX];
+            int length = snprintf(path, sizeof(path), "%s/%s", home, entry->d_name);
+            CHECK(length > 0 && (size_t)length < sizeof(path));
+            if (file_equals(path, expected)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    CHECK(closedir(folder) == 0);
+    return found;
+}
+
+static void test_write_timeout(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    int64_t start = current_time_ms();
+    CHECK(type_keys(sync_editors[0].output.fd, ":call setline(1, 'timeout') | write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "timeout\n");
+
+    wait_for_fd(client.fd, POLLIN, start + 12000);
+    char byte;
+    CHECK(recv(client.fd, &byte, 1, 0) == 0);
+    CHECK(current_time_ms() - start >= 9800);
+    expect_sync_buffer(&sync_editors[0], "Disconnected\nunix\n1\ntimeout");
+    CHECK(has_recovery_draft('a', "timeout\n"));
+    stop_fake_server(&client);
+    puts("PASS write times out after ten seconds and keeps a draft");
+}
+
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
 {
     const char original[] = "seed\r\nmiddle\r\nlast";
@@ -1098,6 +1138,7 @@ int main(int argc, char **argv)
     test_server(argv[2]);
     test_two_vims(argv[2], vim, launcher);
     test_slow_write(vim, launcher);
+    test_write_timeout(vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
