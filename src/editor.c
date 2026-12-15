@@ -326,14 +326,15 @@ void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
     }
   }
 
-  /*
-    Match these options so reading back gives the new text's bytes.
-    Empty text has no line endings, so keep the buffer's own settings.
-   */
+  // Empty text keeps the buffer's final newline setting for the next edit.
   if (length > 0) {
     int ends_with_newline = text[length - 1] == '\n';
     call_vim(L, "setbufvar", "isi", buffer, "&endofline", ends_with_newline);
     lua_pop(L, 1);
+  }
+
+  // Without a line break we cannot tell LF from CRLF, so keep 'fileformat'.
+  if (strchr(text, '\n') != NULL) {
     const char *format = "unix";
     if (strstr(text, "\r\n") != NULL) {
       format = "dos";
