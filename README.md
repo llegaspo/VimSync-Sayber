@@ -48,17 +48,22 @@ the launcher starts Vim with the plugin loaded. The source files are
 
 ### Setting up a clean checkout
 
-On Ubuntu 24.04, install the compiler, Make, and Vim with Lua support.
+On Ubuntu 24.04, install the compiler, Make, Vim with Lua support, and the
+Lua headers that the plugin is built against.
 
 ```sh
-sudo apt install build-essential vim-nox
+sudo apt install build-essential vim-nox pkg-config liblua5.1-0-dev
 ```
 
 - Vim must use UTF-8. If the terminal has no UTF-8 locale (`echo $LANG` prints
   nothing or `C`), Vim starts in `latin1` and refuses to connect with "Set the
   editor encoding to utf-8 before connecting". Set `LANG=C.UTF-8` first, or
   add `set encoding=utf-8` to your `~/.vimrc`.
-- Vim needs `+lua`. On Debian and Ubuntu, `vim-nox` embeds LuaJIT.
+- Vim needs `+lua`. On Ubuntu 24.04, `vim-nox` embeds Lua 5.1, so `make`
+  needs `pkg-config` and `liblua5.1-0-dev`. Without them it stops with
+  "Install pkg-config and the lua5.1 development files". If your Vim embeds
+  LuaJIT instead (`vim --version` lists `-lluajit-5.1`), install
+  `libluajit-5.1-dev`.
 - Addresses use a numeric IP, not a host name: `127.0.0.1:/path` works, while
   `localhost:/path` is accepted by the launcher but fails to connect.
 
@@ -141,20 +146,19 @@ starts from the same three lines.
    because each Vim waits at most that long for the server to answer an edit
    before it disconnects.
 4. **Nothing is lost.** The Vim whose change stayed in the file prints
-   `VimSync: Local recovery copy: /tmp/vimsync-draft-...`, because the other
-   change reached it before its own edit was saved. The other Vim's change is
-   in a conflict copy on the server laptop.
+   `VimSync recovery draft: /tmp/vimsync-draft-...` at the bottom, because
+   the other change reached it before its own edit was saved. The draft keeps
+   that Vim's text. The other Vim's change is in a conflict copy on the server
+   laptop, next to `previous`, the text before the last save.
 
    ```sh
    ls ~/course-share/.vimsync-history/notes.txt/
    cat ~/course-share/.vimsync-history/notes.txt/conflict-*
    ```
 
-5. **Status.** Run `:VimSyncStatus` in each Vim. It prints the address, the
-   current revision and whether the last edit is saved, for example
-   `192.168.1.123:/home/user/course-share/notes.txt | revision 5 | synced`.
-   Both Vims show the same revision. The Vim from step 4 also ends the line
-   with `| recovery /tmp/vimsync-draft-...`.
+5. **Status.** Run `:VimSyncStatus` in each Vim. Both print `Connected`,
+   and both show the same text, so the conflict is over and the editors are
+   still in sync.
 6. **Save and quit.** Run `:wq` in both Vims to save and close the shared tab.
    Vim stays open with an empty tab, so run `:qa` to exit it. Press Ctrl-C in
    the server's terminal to stop the server, and run
@@ -164,22 +168,23 @@ starts from the same three lines.
 
 These are the messages we saw while testing the steps above, what caused each
 one, and how to fix it. Vim prints its messages at the bottom of the screen.
+When the launcher cannot connect, Vim first prints `Error detected while
+processing command line` and asks you to press Enter.
 
-- `VimSync: Disconnected: Connection: Connection refused` in Vim. Nothing is
+- `Open request: Connection refused` in Vim. Nothing is
   listening on that address and port. The usual cause is a server started
   without `-b`, which listens only on `127.0.0.1` and prints
   `VimSync listening on 127.0.0.1 port 4545`. Restart it with `-b` and the
   server laptop's LAN address, or `-b 0.0.0.0`. Also check that the address
   and port typed in Vim match the ones the server printed.
-- `VimSync: Disconnected: Timed out waiting for the server` in Vim, about five
-  seconds after starting. The address is reachable, but nothing answers. A
+- `Open request: Connection timed out` in Vim, about five seconds after
+  starting. The address is reachable, but nothing answers. A
   firewall on the server laptop is dropping the connection; allow the port as
   in step 4.
-- `VimSync: Disconnected: Open file: No such file or directory` in Vim. The
+- `Open file: No such file or directory` in Vim. The
   folder is right but the file name is not. Copy the path printed by
   `realpath` in step 2.
-- `VimSync: Disconnected: Use an absolute server file path inside the shared
-  directory` in Vim. The path is outside the folder given to the server.
+- `Choose an absolute file path inside the shared folder` in Vim. The path is outside the folder given to the server.
   Shared files must be inside that folder.
 - `vimsync: "...:~/notes.txt" is not a valid address.` from the launcher. The
   path must start with `/`. Write the full path from step 2 instead of `~`.
