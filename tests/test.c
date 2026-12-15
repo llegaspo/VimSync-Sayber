@@ -941,6 +941,38 @@ static void test_full_server(const char *program)
     puts("PASS full server sends FAILURE before closing an extra client");
 }
 
+static void test_empty_save_restart(const char *program)
+{
+    const char original[] = "delete me\n";
+    char path[sizeof(server_root) + sizeof("/empty.txt")];
+    snprintf(path, sizeof(path), "%s/empty.txt", server_root);
+    write_file(path, original, strlen(original));
+    char previous[sizeof(server_root) + sizeof("/.vimsync-history/empty.txt/previous")];
+    snprintf(previous, sizeof(previous), "%s/.vimsync-history/empty.txt/previous", server_root);
+
+    char port[6];
+    start_server(program, port);
+    struct test_client writer = open_shared_file(port, path, original);
+    struct test_client peer = open_shared_file(port, path, original);
+    send_message(&writer, MSG_EDIT, 1, "");
+    expect_server_message(&writer, MSG_SAVED, 2, "");
+    expect_server_message(&peer, MSG_STATE, 2, "");
+    struct stat info;
+    CHECK(stat(path, &info) == 0 && info.st_size == 0);
+    CHECK(file_equals(previous, original));
+    close_test_client(&writer);
+    close_test_client(&peer);
+    stop_server();
+
+    start_server(program, port);
+    struct test_client reopened = open_shared_file(port, path, "");
+    CHECK(stat(path, &info) == 0 && info.st_size == 0);
+    CHECK(file_equals(previous, original));
+    close_test_client(&reopened);
+    stop_server();
+    puts("PASS empty save and previous text survive a server restart");
+}
+
 static void start_sync_editor(unsigned index, const char *vim, const char *launcher,
                               const char *address)
 {
@@ -1083,6 +1115,7 @@ int main(int argc, char **argv)
     test_document();
     test_server(argv[2]);
     test_full_server(argv[2]);
+    test_empty_save_restart(argv[2]);
     test_two_vims(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
