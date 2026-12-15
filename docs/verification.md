@@ -35,3 +35,19 @@ shared file and the recovery files created during that run.
 The shared file kept 93 of 180 keys across the three runs. A draft or
 conflict copy can contain several keys, and the same key can appear in
 multiple copies.
+
+## Simultaneous typing after the save changes
+
+On 2026-12-15, we repeated `time ./tests/typing-race.sh` three times on
+`2e30e65eb2d7efc81c72d6f3890a97bc16f32d5f`, the merge of PR #26.
+The script and typing rate were the same as in the first three runs.
+
+| Run | A kept | B kept | Total kept | Local drafts | Server conflict copies | Elapsed |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 22/30 | 7/30 | 29/60 | 28 | 3 | 3.340 s |
+| 2 | 5/30 | 22/30 | 27/60 | 30 | 4 | 3.334 s |
+| 3 | 4/30 | 25/30 | 29/60 | 30 | 1 | 3.332 s |
+
+The shared file kept 85 of 180 keys across these runs, compared with 93 of
+180 in the earlier runs. Checking whether every displaced key is recoverable
+requires reading the drafts and conflict copies.
