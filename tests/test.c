@@ -1045,6 +1045,27 @@ static void test_write_timeout(const char *vim, const char *launcher)
     puts("PASS write times out after ten seconds and keeps a draft");
 }
 
+static void test_empty_write(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    CHECK(type_keys(sync_editors[0].output.fd, "ggdG:write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "");
+    send_message(&client, MSG_SAVED, 2, "");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\n");
+
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 250) == 0);
+    CHECK(type_keys(sync_editors[0].output.fd, "gg0iagain\033:write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 2, "again\n");
+    send_message(&client, MSG_SAVED, 3, "again\n");
+
+    send_message(&client, MSG_STATE, 4, "\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\n");
+    CHECK(poll(&ready, 1, 250) == 0);
+    stop_fake_server(&client);
+    puts("PASS deleting all lines saves zero bytes and typing keeps the final newline");
+}
+
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
 {
     const char original[] = "seed\r\nmiddle\r\nlast";
@@ -1137,6 +1158,7 @@ int main(int argc, char **argv)
     test_document();
     test_server(argv[2]);
     test_two_vims(argv[2], vim, launcher);
+    test_empty_write(vim, launcher);
     test_slow_write(vim, launcher);
     test_write_timeout(vim, launcher);
 
