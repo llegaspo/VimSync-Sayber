@@ -1358,7 +1358,7 @@ static void test_two_vims(const char *server, const char *vim, const char *launc
     CHECK(type_keys(second->output.fd, "ggjdG") == 0);
     expect_server_message(&observer, MSG_STATE, 3, "LIVE seed");
     CHECK(file_equals(path, "LIVE seed"));
-    expect_sync_buffer(first, "Connected\nunix\n0\nLIVE seed");
+    expect_sync_buffer(first, "Connected\ndos\n0\nLIVE seed");
 
     // Send other line endings through the server, then let Vim edit each one.
     const struct {
@@ -1368,7 +1368,7 @@ static void test_two_vims(const char *server, const char *vim, const char *launc
     } fixtures[] = {
         {"one\ntwo\n", "Connected\nunix\n1\none\ntwo", "Xone\ntwo\n"},
         {"one\r\ntwo\r\n", "Connected\ndos\n1\none\ntwo", "Xone\r\ntwo\r\n"},
-        {"short", "Connected\nunix\n0\nshort", "Xshort"},
+        {"short", "Connected\ndos\n0\nshort", "Xshort"},
         {"short\n\n", "Connected\nunix\n1\nshort\n", "Xshort\n\n"},
     };
     uint32_t revision = 3;
