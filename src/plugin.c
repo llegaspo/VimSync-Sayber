@@ -14,7 +14,7 @@
 
 #define OPEN_TIMEOUT_MS 5000
 #define SYNC_INTERVAL_MS 75
-#define SAVE_TIMEOUT_MS 2500
+#define SAVE_TIMEOUT_MS 10000
 
 static struct sync_session {
     int fd;
@@ -65,6 +65,11 @@ static void refresh_local_text(lua_State *L)
         if (text == NULL) {
             luaL_error(L, "%s", error);
             return;
+        }
+        // Vim keeps a placeholder line when the buffer is emptied.
+        if ((strcmp(text, "\n") == 0 || strcmp(text, "\r\n") == 0) &&
+            session.local_text != NULL && strcmp(text, session.local_text) != 0) {
+            text[0] = '\0';
         }
         if (session.local_text != NULL && strcmp(text, session.local_text) == 0) {
             free(text);

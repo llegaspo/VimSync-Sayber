@@ -5,11 +5,39 @@ Each Vim connects to a TCP server to share changes to a document.
 
 ## Server and files on disk
 
-The server handles client connections, saves document changes, and keeps recovery
-copies. The planned source files are `src/server.c`, `src/server.h`,
-`src/server_main.c`, `src/document.c`, and `src/document.h`.
+The server uses `poll()` to handle up to **32 connected clients**. A 33rd client
+receives `FAILURE: Server is full` before its connection closes. Each client opens
+one file. See [server.c](src/server.c) and [document.c](src/document.c).
 
-Tests will cover saving an empty document and reopening it after a server restart.
+- Files must already exist and contain at most **256 KiB (262144 bytes)** of UTF-8
+  text. Empty files and files without a final newline are supported. Line endings
+  must be consistently LF or CRLF; NUL bytes, invalid UTF-8 and bare CR are refused.
+- Paths must be absolute, inside the shared folder, and at most 4095 bytes long.
+  Subfolders are supported. Empty path components, `.` and `..`, tabs and line
+  breaks in names are refused.
+- Symlinks, including folders in the path, hard links, directories, pipes and
+  other nonregular files are refused. Any path component beginning with
+  `.vimsync-` is reserved, including the history folder and temporary files.
+
+Before a changed save, the server checks that another program has not changed the
+file. Changed saves to read-only files are refused. It writes a temporary file in
+the same folder, keeps the file's read, write and execute permissions, calls
+`fsync()`, renames it over the shared file, then calls `fsync()` on the folder.
+Only then does the writer receive `SAVED`; other clients sharing the file receive
+`STATE`.
+
+Recovery copies are stored beside each file in `.vimsync-history/<name>/`:
+
+- `previous` receives the current text before a changed edit is saved. The next
+  changed save replaces this copy.
+- A separate `conflict-*` copy also keeps that text when an edit based on an older
+  revision replaces it. The incoming edit becomes the whole file, even if the two
+  clients edited different lines. Later saves do not replace these conflict copies.
+
+Identical text adds no history. Empty saves leave a zero-byte file, with the old
+text in `previous`. The saved file and history copies survive a server restart.
+When the server is full, a message is rejected or an outgoing queue fills, it logs
+the client socket number and reason to standard error.
 
 ## Wire, launcher and setup
 
@@ -206,6 +234,22 @@ TCP is a stream of bytes, so one `read()` can return half of a message or two
 messages together. `next_message()` in `src/protocol.c` keeps the received
 bytes in a queue and only takes a message out once the length in its header
 says all of it has arrived.
+
+## How synchronization works
+
+VimSync checks the shared buffer every 75 ms and keeps one edit in flight.
+Each edit carries the full buffer and the last known server revision. After
+`SAVED`, the next edit uses the revision in that reply. Other editors receive
+the updated text in a `STATE` message.
+
+`:w` waits up to 10 seconds for the server to acknowledge pending edits.
+Deleting every line with `ggdG` saves a zero-byte file. If a save times out or
+the connection fails, VimSync disconnects and tries to save pending text in a
+private `vimsync-draft-*` file. The buffer stays available for a local save.
+
+The server keeps the latest accepted edit in the shared file. It stores
+displaced text from a stale edit in a conflict copy under `.vimsync-history/`.
+VimSync also saves a local draft before a peer update replaces unsent text.
 
 ## Verification
 

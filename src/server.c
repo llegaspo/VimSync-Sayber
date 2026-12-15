@@ -4,10 +4,16 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static void log_drop(int fd, const char *reason)
+{
+    fprintf(stderr, "Dropped client fd %d: %s\n", fd, reason);
+}
 
 void server_init(struct server *server, int root_fd, const char *root_path, int listen_fd)
 {
@@ -32,6 +38,12 @@ int server_add_client(struct server *server, int fd)
             return 0;
         }
     }
+    log_drop(fd, "Server is full");
+    struct connection conn = {0};
+    if (queue_message(&conn, MSG_FAILURE, 0, "Server is full") == 0) {
+        send_bytes(&conn, fd);
+    }
+    connection_free(&conn);
     close(fd);
     errno = ENOSPC;
     return -1;
@@ -59,6 +71,7 @@ static void close_client(struct client *client)
 
 static void reject_client(struct client *client, const char *reason)
 {
+    log_drop(client->fd, reason);
     leave_document(client);
     if (queue_message(&client->conn, MSG_FAILURE, 0, reason) < 0) {
         close_client(client);
@@ -71,6 +84,11 @@ static void send_snapshot(struct client *client, enum message_type type)
 {
     struct document *doc = client->doc;
     if (queue_message(&client->conn, type, doc->revision, doc->text) < 0) {
+        if (errno == ENOBUFS) {
+            log_drop(client->fd, "Too slow to read");
+        } else {
+            log_drop(client->fd, "Cannot queue reply");
+        }
         close_client(client);
     }
 }

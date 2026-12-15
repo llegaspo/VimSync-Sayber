@@ -786,7 +786,7 @@ static void remove_server_root(void)
     server_root[0] = '\0';
 }
 
-static void start_server(const char *program, char port[6])
+static void start_server_with_log(const char *program, char port[6], int log_fd)
 {
     int output[2];
     CHECK(pipe(output) == 0);
@@ -799,6 +799,14 @@ static void start_server(const char *program, char port[6])
         }
         if (output[1] != STDOUT_FILENO) {
             close(output[1]);
+        }
+        if (log_fd >= 0) {
+            if (dup2(log_fd, STDERR_FILENO) < 0) {
+                _exit(126);
+            }
+            if (log_fd != STDERR_FILENO) {
+                close(log_fd);
+            }
         }
         // Let the OS choose a free port so concurrent tests do not clash.
         execl(program, program, "-b", "127.0.0.1", "-p", "0", server_root,
@@ -818,6 +826,11 @@ static void start_server(const char *program, char port[6])
     CHECK(sscanf(line, "VimSync listening on 127.0.0.1 port %u", &bound_port) == 1);
     CHECK(bound_port > 0 && bound_port <= 65535);
     snprintf(port, 6, "%u", bound_port);
+}
+
+static void start_server(const char *program, char port[6])
+{
+    start_server_with_log(program, port, -1);
 }
 
 static void stop_server(void)
@@ -844,8 +857,7 @@ static void send_message(struct test_client *client, enum message_type type,
     }
 }
 
-static void expect_server_message(struct test_client *client, enum message_type type,
-                                  uint32_t revision, const char *text)
+static struct message read_server_message(struct test_client *client)
 {
     struct message message;
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
@@ -856,6 +868,13 @@ static void expect_server_message(struct test_client *client, enum message_type 
         result = next_message(&client->conn, &message);
     }
     CHECK(result == 1);
+    return message;
+}
+
+static void expect_server_message(struct test_client *client, enum message_type type,
+                                  uint32_t revision, const char *text)
+{
+    struct message message = read_server_message(client);
     if (message.type != type || message.revision != revision || strcmp(message.text, text) != 0) {
         fprintf(stderr, "Expected type %d at revision %u with text <%s>, "
                         "got type %d at revision %u with text <%s>.\n",
@@ -885,7 +904,6 @@ static void close_test_client(struct test_client *client)
 
 static void test_server(const char *program)
 {
-    create_server_root();
     char path[sizeof(server_root) + sizeof("/notes.txt")];
     snprintf(path, sizeof(path), "%s/notes.txt", server_root);
     write_file(path, "start\n", strlen("start\n"));
@@ -919,8 +937,153 @@ static void test_server(const char *program)
     struct test_client reopened = open_shared_file(port, path, "stale edit\n");
     close_test_client(&reopened);
     stop_server();
-    remove_server_root();
     puts("PASS server replies, persisted edits, conflict copies, and restart");
+}
+
+static void test_full_server(const char *program)
+{
+    char path[sizeof(server_root) + sizeof("/full.txt")];
+    snprintf(path, sizeof(path), "%s/full.txt", server_root);
+    write_file(path, "start\n", strlen("start\n"));
+
+    char port[6];
+    start_server(program, port);
+    struct test_client clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i] = open_shared_file(port, path, "start\n");
+    }
+
+    struct test_client extra = {.fd = connect_to_server("127.0.0.1", port)};
+    CHECK(extra.fd >= 0);
+    wait_for_fd(extra.fd, POLLOUT, current_time_ms() + TIMEOUT_MS);
+    CHECK(finish_connecting(extra.fd) == 0);
+    expect_server_message(&extra, MSG_FAILURE, 0, "Server is full");
+    wait_for_fd(extra.fd, POLLIN, current_time_ms() + TIMEOUT_MS);
+    char byte;
+    CHECK(read(extra.fd, &byte, 1) == 0);
+    close_test_client(&extra);
+
+    send_message(&clients[0], MSG_EDIT, 1, "start\n");
+    expect_server_message(&clients[0], MSG_SAVED, 1, "start\n");
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_test_client(&clients[i]);
+    }
+    stop_server();
+    puts("PASS full server sends FAILURE before closing an extra client");
+}
+
+static void test_empty_save_restart(const char *program)
+{
+    const char original[] = "delete me\n";
+    char path[sizeof(server_root) + sizeof("/empty.txt")];
+    snprintf(path, sizeof(path), "%s/empty.txt", server_root);
+    write_file(path, original, strlen(original));
+    char previous[sizeof(server_root) + sizeof("/.vimsync-history/empty.txt/previous")];
+    snprintf(previous, sizeof(previous), "%s/.vimsync-history/empty.txt/previous", server_root);
+
+    char port[6];
+    start_server(program, port);
+    struct test_client writer = open_shared_file(port, path, original);
+    struct test_client peer = open_shared_file(port, path, original);
+    send_message(&writer, MSG_EDIT, 1, "");
+    expect_server_message(&writer, MSG_SAVED, 2, "");
+    expect_server_message(&peer, MSG_STATE, 2, "");
+    struct stat info;
+    CHECK(stat(path, &info) == 0 && info.st_size == 0);
+    CHECK(file_equals(previous, original));
+    close_test_client(&writer);
+    close_test_client(&peer);
+    stop_server();
+
+    start_server(program, port);
+    struct test_client reopened = open_shared_file(port, path, "");
+    CHECK(stat(path, &info) == 0 && info.st_size == 0);
+    CHECK(file_equals(previous, original));
+    close_test_client(&reopened);
+    stop_server();
+    puts("PASS empty save and previous text survive a server restart");
+}
+
+static void test_client_drop_logs(const char *program)
+{
+    char path[sizeof(server_root) + sizeof("/drops.txt")];
+    snprintf(path, sizeof(path), "%s/drops.txt", server_root);
+    write_file(path, "start\n", strlen("start\n"));
+    char log_path[sizeof(server_root) + sizeof("/drops.log")];
+    snprintf(log_path, sizeof(log_path), "%s/drops.log", server_root);
+    int log_fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(log_fd >= 0);
+
+    char port[6];
+    start_server_with_log(program, port, log_fd);
+    struct test_client clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i] = open_shared_file(port, path, "start\n");
+    }
+    struct test_client extra = {.fd = connect_to_server("127.0.0.1", port)};
+    CHECK(extra.fd >= 0);
+    wait_for_fd(extra.fd, POLLOUT, current_time_ms() + TIMEOUT_MS);
+    CHECK(finish_connecting(extra.fd) == 0);
+    expect_server_message(&extra, MSG_FAILURE, 0, "Server is full");
+    close_test_client(&extra);
+    send_message(&clients[0], MSG_STATE, 1, "bad");
+    expect_server_message(&clients[0], MSG_FAILURE, 0, "Invalid edit, revision or text");
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_test_client(&clients[i]);
+    }
+    stop_server();
+
+    start_server_with_log(program, port, log_fd);
+    struct test_client writer = open_shared_file(port, path, "start\n");
+    struct test_client slow = open_shared_file(port, path, "start\n");
+    int receive_size = 1024;
+    CHECK(setsockopt(slow.fd, SOL_SOCKET, SO_RCVBUF, &receive_size, sizeof(receive_size)) == 0);
+    char *text = malloc(MAX_TEXT_SIZE + 1);
+    CHECK(text != NULL);
+    memset(text, 'x', MAX_TEXT_SIZE);
+    text[MAX_TEXT_SIZE] = '\0';
+    for (uint32_t revision = 1; revision <= 64; revision++) {
+        if (revision % 2 == 0) {
+            text[0] = 'y';
+        } else {
+            text[0] = 'x';
+        }
+        send_message(&writer, MSG_EDIT, revision, text);
+        expect_server_message(&writer, MSG_SAVED, revision + 1, text);
+    }
+    free(text);
+    close_test_client(&writer);
+    close_test_client(&slow);
+    stop_server();
+
+    CHECK(lseek(log_fd, 0, SEEK_SET) == 0);
+    FILE *log = fdopen(log_fd, "r");
+    CHECK(log != NULL);
+    int full_count = 0;
+    int bad_count = 0;
+    int slow_count = 0;
+    char line[ERROR_SIZE + 64];
+    while (fgets(line, sizeof(line), log) != NULL) {
+        int client_fd;
+        char reason[ERROR_SIZE];
+        CHECK(sscanf(line, "Dropped client fd %d: %255[^\n]", &client_fd, reason) == 2);
+        CHECK(client_fd >= 0);
+        if (strcmp(reason, "Server is full") == 0) {
+            full_count++;
+        } else if (strcmp(reason, "Invalid edit, revision or text") == 0) {
+            bad_count++;
+        } else if (strcmp(reason, "Too slow to read") == 0) {
+            slow_count++;
+        } else {
+            CHECK(0);
+        }
+    }
+    CHECK(!ferror(log));
+    CHECK(fclose(log) == 0);
+    CHECK(full_count == 1);
+    CHECK(bad_count == 1);
+    CHECK(slow_count == 1);
+    puts("PASS dropped clients are logged once with their socket and reason");
 }
 
 static void start_sync_editor(unsigned index, const char *vim, const char *launcher,
@@ -977,6 +1140,169 @@ static void stop_sync_editor(struct sync_editor *editor)
     editor->pid = 0;
     CHECK(close(editor->output.fd) == 0);
     CHECK(result == 0);
+}
+
+static struct test_client start_fake_server(const char *vim, const char *launcher)
+{
+    strcpy(server_root, "/tmp/vimsync-server-XXXXXX");
+    CHECK(mkdtemp(server_root) != NULL);
+    unsigned port;
+    int listener = listen_for_clients("127.0.0.1", "0", &port);
+    CHECK(listener >= 0);
+
+    char path[sizeof(server_root) + sizeof("/notes.txt")];
+    snprintf(path, sizeof(path), "%s/notes.txt", server_root);
+    char address[sizeof(path) + sizeof("127.0.0.1:65535:")];
+    snprintf(address, sizeof(address), "127.0.0.1:%u:%s", port, path);
+    start_sync_editor(0, vim, launcher, address);
+    wait_for_fd(listener, POLLIN, current_time_ms() + TIMEOUT_MS);
+    struct test_client client = {.fd = accept(listener, NULL, NULL)};
+    CHECK(client.fd >= 0 && set_nonblocking(client.fd) == 0);
+    CHECK(close(listener) == 0);
+    expect_server_message(&client, MSG_OPEN, 0, path);
+    send_message(&client, MSG_STATE, 1, "base\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nbase");
+    return client;
+}
+
+static void stop_fake_server(struct test_client *client)
+{
+    stop_sync_editor(&sync_editors[0]);
+    sync_editors[0].output.fd = -1;
+    close_test_client(client);
+    CHECK(nftw(server_root, remove_test_entry, 8, FTW_DEPTH | FTW_PHYS) == 0);
+    server_root[0] = '\0';
+}
+
+static void test_slow_write(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    CHECK(type_keys(sync_editors[0].output.fd, ":call setline(1, 'slow save') | write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "slow save\n");
+
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 3000) == 0);
+    send_message(&client, MSG_SAVED, 2, "slow save\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nslow save");
+    stop_fake_server(&client);
+    puts("PASS write accepts SAVED after three seconds");
+}
+
+static int has_recovery_draft(char editor, const char *expected)
+{
+    char home[sizeof(server_root) + sizeof("/vim-a")];
+    snprintf(home, sizeof(home), "%s/vim-%c", server_root, editor);
+    DIR *folder = opendir(home);
+    CHECK(folder != NULL);
+    int found = 0;
+    const struct dirent *entry;
+    while ((entry = readdir(folder)) != NULL) {
+        if (strncmp(entry->d_name, "vimsync-draft-", sizeof("vimsync-draft-") - 1) == 0) {
+            char path[PATH_MAX];
+            int length = snprintf(path, sizeof(path), "%s/%s", home, entry->d_name);
+            CHECK(length > 0 && (size_t)length < sizeof(path));
+            if (file_equals(path, expected)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    CHECK(closedir(folder) == 0);
+    return found;
+}
+
+static void test_write_timeout(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    int64_t start = current_time_ms();
+    CHECK(type_keys(sync_editors[0].output.fd, ":call setline(1, 'timeout') | write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "timeout\n");
+
+    wait_for_fd(client.fd, POLLIN, start + 12000);
+    char byte;
+    CHECK(recv(client.fd, &byte, 1, 0) == 0);
+    CHECK(current_time_ms() - start >= 9800);
+    expect_sync_buffer(&sync_editors[0], "Disconnected\nunix\n1\ntimeout");
+    CHECK(has_recovery_draft('a', "timeout\n"));
+    stop_fake_server(&client);
+    puts("PASS write times out after ten seconds and keeps a draft");
+}
+
+static void test_empty_write(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    CHECK(type_keys(sync_editors[0].output.fd, "ggdG:write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "");
+    send_message(&client, MSG_SAVED, 2, "");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\n");
+
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 250) == 0);
+    CHECK(type_keys(sync_editors[0].output.fd, "gg0iagain\033:write\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 2, "again\n");
+    send_message(&client, MSG_SAVED, 3, "again\n");
+
+    send_message(&client, MSG_STATE, 4, "\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\n");
+    CHECK(poll(&ready, 1, 250) == 0);
+    stop_fake_server(&client);
+    puts("PASS deleting all lines saves zero bytes and typing keeps the final newline");
+}
+
+static void test_disconnect_with_pending_edit(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
+    CHECK(type_keys(editor->output.fd, ":call setline(1, 'pending edit')\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "pending edit\n");
+
+    CHECK(type_keys(editor->output.fd, ":VimSyncDisconnect\r") == 0);
+    wait_for_fd(client.fd, POLLIN, current_time_ms() + TIMEOUT_MS);
+    char byte;
+    CHECK(recv(client.fd, &byte, 1, 0) == 0);
+    expect_sync_buffer(editor, "Disconnected\nunix\n1\npending edit");
+    CHECK(has_recovery_draft('a', "pending edit\n"));
+    stop_fake_server(&client);
+    puts("PASS disconnect keeps an edit that has not been acknowledged");
+}
+
+static void test_simultaneous_edits(struct test_client *observer, const char *path,
+                                    uint32_t revision)
+{
+    const char first[] = "writer a\n";
+    const char second[] = "writer b\n";
+    send_message(observer, MSG_EDIT, revision, "ready\n");
+    revision++;
+    expect_server_message(observer, MSG_SAVED, revision, "ready\n");
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nready");
+    expect_sync_buffer(&sync_editors[1], "Connected\nunix\n1\nready");
+    CHECK(kill(server_pid, SIGSTOP) == 0);
+    int status;
+    CHECK(waitpid(server_pid, &status, WUNTRACED) == server_pid && WIFSTOPPED(status));
+
+    CHECK(type_keys(sync_editors[0].output.fd,
+                    ":call setline(1, 'writer a')\r") == 0);
+    CHECK(type_keys(sync_editors[1].output.fd,
+                    ":call setline(1, 'writer b')\r") == 0);
+    expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nwriter a");
+    expect_sync_buffer(&sync_editors[1], "Connected\nunix\n1\nwriter b");
+    struct pollfd ready = {.fd = observer->fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 300) == 0);
+    CHECK(kill(server_pid, SIGCONT) == 0);
+
+    struct message earlier = read_server_message(observer);
+    struct message later = read_server_message(observer);
+    bool first_won = strcmp(later.text, first) == 0;
+    check_message(&earlier, MSG_STATE, revision + 1, first_won ? second : first);
+    check_message(&later, MSG_STATE, revision + 2, first_won ? first : second);
+    CHECK(file_equals(path, later.text));
+    char history[sizeof(server_root) + sizeof("/.vimsync-history/sync.txt")];
+    snprintf(history, sizeof(history), "%s/.vimsync-history/sync.txt", server_root);
+    CHECK(count_conflicts(history, earlier.text) > 0 ||
+          has_recovery_draft(first_won ? 'b' : 'a', earlier.text));
+    free(earlier.text);
+    free(later.text);
+    puts("PASS simultaneous edits remain recoverable");
 }
 
 static struct test_client start_two_vims(const char *server, const char *vim,
@@ -1058,6 +1384,7 @@ static void test_two_vims(const char *server, const char *vim, const char *launc
         CHECK(file_equals(path, fixtures[i].edited));
     }
 
+    test_simultaneous_edits(&observer, path, revision);
     stop_two_vims(&observer);
     puts("PASS two Vims shared live typing, shorter text, and exact line endings");
 }
@@ -1107,9 +1434,20 @@ int main(int argc, char **argv)
     test_loopback();
     puts("PASS wire bytes, stream framing, address parsing, UTF-8, and loopback TCP");
     test_document();
+
     CHECK(atexit(cleanup_sync_test) == 0);
+    create_server_root();
     test_server(argv[2]);
+    test_full_server(argv[2]);
+    test_empty_save_restart(argv[2]);
+    test_client_drop_logs(argv[2]);
+    remove_server_root();
+
     test_two_vims(argv[2], vim, launcher);
+    test_empty_write(vim, launcher);
+    test_slow_write(vim, launcher);
+    test_write_timeout(vim, launcher);
+    test_disconnect_with_pending_edit(vim, launcher);
     test_crlf_after_one_line_update(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
