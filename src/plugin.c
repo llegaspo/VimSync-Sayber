@@ -14,7 +14,7 @@
 
 #define OPEN_TIMEOUT_MS 5000
 #define SYNC_INTERVAL_MS 75
-#define SAVE_TIMEOUT_MS 2500
+#define SAVE_TIMEOUT_MS 10000
 
 static struct sync_session {
     int fd;
