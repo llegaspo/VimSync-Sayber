@@ -207,6 +207,22 @@ messages together. `next_message()` in `src/protocol.c` keeps the received
 bytes in a queue and only takes a message out once the length in its header
 says all of it has arrived.
 
+## How synchronization works
+
+VimSync checks the shared buffer every 75 ms and keeps one edit in flight.
+Each edit carries the full buffer and the last known server revision. After
+`SAVED`, the next edit uses the revision in that reply. Other editors receive
+the updated text in a `STATE` message.
+
+`:w` waits up to 10 seconds for the server to acknowledge pending edits.
+Deleting every line with `ggdG` saves a zero-byte file. If a save times out or
+the connection fails, VimSync disconnects and tries to save pending text in a
+private `vimsync-draft-*` file. The buffer stays available for a local save.
+
+The server keeps the latest accepted edit in the shared file. It stores
+displaced text from a stale edit in a conflict copy under `.vimsync-history/`.
+VimSync also saves a local draft before a peer update replaces unsent text.
+
 ## Verification
 
 Run the team harness with GNU Make, a C11 compiler, and Vim with `+lua`.
