@@ -46,11 +46,18 @@ done
 wait_for buffer_loaded a
 wait_for buffer_loaded b
 
-# Append to different lines, sending each editor's 30 keys in one burst.
+# Keep both editors in Insert mode on different lines.
 race_tmux send-keys -t race:a ggA
 race_tmux send-keys -t race:b GA
-race_tmux send-keys -t race:a -N 30 -l A
-race_tmux send-keys -t race:b -N 30 -l B
+
+for key in {1..30}; do
+    # Include the time spent sending both keys in each 100 ms interval.
+    sleep 0.1 &
+    tick=$!
+    race_tmux send-keys -t race:a -l A
+    race_tmux send-keys -t race:b -l B
+    wait "$tick"
+done
 
 # Vim only writes the marker after :write finishes.
 for editor in a b; do
