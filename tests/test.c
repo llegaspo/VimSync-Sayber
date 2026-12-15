@@ -909,6 +909,38 @@ static void test_server(const char *program)
     puts("PASS server replies, persisted edits, conflict copies, and restart");
 }
 
+static void test_full_server(const char *program)
+{
+    char path[sizeof(server_root) + sizeof("/full.txt")];
+    snprintf(path, sizeof(path), "%s/full.txt", server_root);
+    write_file(path, "start\n", strlen("start\n"));
+
+    char port[6];
+    start_server(program, port);
+    struct test_client clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i] = open_shared_file(port, path, "start\n");
+    }
+
+    struct test_client extra = {.fd = connect_to_server("127.0.0.1", port)};
+    CHECK(extra.fd >= 0);
+    wait_for_fd(extra.fd, POLLOUT, current_time_ms() + TIMEOUT_MS);
+    CHECK(finish_connecting(extra.fd) == 0);
+    expect_server_message(&extra, MSG_FAILURE, 0, "Server is full");
+    wait_for_fd(extra.fd, POLLIN, current_time_ms() + TIMEOUT_MS);
+    char byte;
+    CHECK(read(extra.fd, &byte, 1) == 0);
+    close_test_client(&extra);
+
+    send_message(&clients[0], MSG_EDIT, 1, "start\n");
+    expect_server_message(&clients[0], MSG_SAVED, 1, "start\n");
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        close_test_client(&clients[i]);
+    }
+    stop_server();
+    puts("PASS full server sends FAILURE before closing an extra client");
+}
+
 static void start_sync_editor(unsigned index, const char *vim, const char *launcher,
                               const char *address)
 {
@@ -1050,6 +1082,7 @@ int main(int argc, char **argv)
     puts("PASS wire bytes, stream framing, address parsing, UTF-8, and loopback TCP");
     test_document();
     test_server(argv[2]);
+    test_full_server(argv[2]);
     test_two_vims(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
