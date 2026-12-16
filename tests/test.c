@@ -1414,6 +1414,38 @@ static void test_crlf_after_one_line_update(const char *server, const char *vim,
     puts("PASS two Vims kept CRLF after a one-line update");
 }
 
+static void test_undo_after_peer_edit(const char *server, const char *vim,
+                                      const char *launcher)
+{
+    char path[PATH_MAX];
+    struct test_client observer = start_two_vims(server, vim, launcher, path, "one\ntwo\n");
+    struct sync_editor *first = &sync_editors[0];
+    struct sync_editor *second = &sync_editors[1];
+    expect_sync_buffer(first, "Connected\nunix\n1\none\ntwo");
+    expect_sync_buffer(second, "Connected\nunix\n1\none\ntwo");
+
+    CHECK(type_keys(first->output.fd, "Gothree\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 2, "one\ntwo\nthree\n");
+    expect_sync_buffer(second, "Connected\nunix\n1\none\ntwo\nthree");
+
+    // Wait for :write to finish so we cannot check the file before Vim handles u.
+    CHECK(type_keys(second->output.fd, "u:write\r") == 0);
+    const char saved[] = ":call writefile([string(&modified)], $VS_TEST_PROBE, 'b')\r";
+    expect_sync_probe(second, saved, "0");
+    CHECK(file_equals(path, "one\ntwo\nthree\n"));
+    expect_sync_buffer(second, "Connected\nunix\n1\none\ntwo\nthree");
+
+    // The second editor should still be able to undo its own typing.
+    CHECK(type_keys(second->output.fd, "GA!\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 3, "one\ntwo\nthree!\n");
+    CHECK(type_keys(second->output.fd, "u") == 0);
+    expect_server_message(&observer, MSG_STATE, 4, "one\ntwo\nthree\n");
+    CHECK(file_equals(path, "one\ntwo\nthree\n"));
+
+    stop_two_vims(&observer);
+    puts("PASS undo kept the other editor's line and removed only local typing");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -1449,6 +1481,7 @@ int main(int argc, char **argv)
     test_write_timeout(vim, launcher);
     test_disconnect_with_pending_edit(vim, launcher);
     test_crlf_after_one_line_update(argv[2], vim, launcher);
+    test_undo_after_peer_edit(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
