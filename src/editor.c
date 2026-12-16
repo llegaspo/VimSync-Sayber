@@ -215,6 +215,14 @@ int editor_buffer_is_loaded(lua_State *L, int buffer) {
   return (int)pop_number(L);
 }
 
+// The shared buffer can be hidden while the user edits another buffer.
+long editor_line_count(lua_State *L, int buffer) {
+  call_vim(L, "getbufline", "iis", buffer, 1, "$");
+  long count = list_length(L, lua_gettop(L));
+  lua_pop(L, 1); // remove the list
+  return count;
+}
+
 // Keep the buffer's line endings, apil ang final newline setting.
 char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   if (!editor_buffer_is_loaded(L, buffer)) {
