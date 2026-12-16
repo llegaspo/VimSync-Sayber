@@ -22,6 +22,9 @@ int editor_open_shared_tab(lua_State *L, const char *address);
 // Check whether the buffer is still loaded.
 int editor_buffer_is_loaded(lua_State *L, int buffer);
 
+// Count the lines in a buffer. Vim keeps one empty line after deleting them all.
+long editor_line_count(lua_State *L, int buffer);
+
 /*
   Read the buffer as one string. The caller must free it.
   Use the buffer's fileformat and endofline settings.
