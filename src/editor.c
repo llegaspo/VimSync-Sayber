@@ -302,6 +302,34 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   return text;
 }
 
+static int replace_lines_without_undo(lua_State *L) {
+  int buffer = (int)luaL_checkinteger(L, 1);
+  const char *text = luaL_checkstring(L, 2);
+
+  // This clears earlier undo history so u cannot undo a teammate's edit.
+  call_vim(L, "setbufvar", "isi", buffer, "&undolevels", -1);
+  lua_pop(L, 1);
+
+  // Send all new lines in one call so Vim applies them together.
+  call_vim(L, "setbufline", "iiL", buffer, 1, text);
+  if (pop_number(L) != 0) {
+    return luaL_error(L, "Could not replace the shared buffer");
+  }
+
+  /*
+    Delete ang sobra, the old lines below the new text.
+    deletebufline() fails when the first line is not there, so check first.
+   */
+  int line_count = count_lines(text);
+  if (buffer_has_line(L, buffer, line_count + 1)) {
+    call_vim(L, "deletebufline", "iis", buffer, line_count + 1, "$");
+    if (pop_number(L) != 0) {
+      return luaL_error(L, "Could not remove the old lines");
+    }
+  }
+  return 0;
+}
+
 // Replace all the lines with text, and delete the old lines below it.
 void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
   if (!editor_buffer_is_loaded(L, buffer)) {
@@ -314,25 +342,27 @@ void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
     return;
   }
 
-  // Send all new lines in one call so Vim applies them together.
-  call_vim(L, "setbufline", "iiL", buffer, 1, text);
-  if (pop_number(L) != 0) {
-    luaL_error(L, "Could not replace the shared buffer");
+  // Save the local value, including whether it inherits the global setting.
+  // Ask for a string because Vim can truncate large numbers on the way to Lua.
+  char expression[64];
+  snprintf(expression, sizeof(expression),
+           "string(getbufvar(%d, '&l:undolevels'))", buffer);
+  call_vim(L, "eval", "s", expression);
+  const char *undo_levels = luaL_checkstring(L, -1);
+
+  // Catch errors so we can restore undo even if Vim rejects the update.
+  lua_pushcfunction(L, replace_lines_without_undo);
+  lua_pushinteger(L, buffer);
+  lua_pushstring(L, text);
+  int status = lua_pcall(L, 2, 0, 0);
+
+  call_vim(L, "setbufvar", "iss", buffer, "&undolevels", undo_levels);
+  lua_pop(L, 1); // setbufvar result
+  if (status != 0) {
+    lua_error(L); // the error from lua_pcall is back on top
     return;
   }
-
-  /*
-    Delete ang sobra, the old lines below the new text.
-    deletebufline() fails when the first line is not there, so check first.
-   */
-  int line_count = count_lines(text);
-  if (buffer_has_line(L, buffer, line_count + 1)) {
-    call_vim(L, "deletebufline", "iis", buffer, line_count + 1, "$");
-    if (pop_number(L) != 0) {
-      luaL_error(L, "Could not remove the old lines");
-      return;
-    }
-  }
+  lua_pop(L, 1); // saved undo setting
 
   // Empty text keeps the buffer's final newline setting for the next edit.
   if (length > 0) {
