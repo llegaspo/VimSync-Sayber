@@ -1287,70 +1287,58 @@ static void stop_fake_server(struct test_client *client)
     server_root[0] = '\0';
 }
 
-static void test_batched_typing(const char *vim, const char *launcher)
+static void test_live_typing(const char *vim, const char *launcher)
 {
     struct test_client client = start_fake_server(vim, launcher);
     struct sync_editor *editor = &sync_editors[0];
     struct pollfd ready = {.fd = client.fd, .events = POLLIN};
 
-    // Each key is more than one Vim timer tick apart, but the word is one edit.
-    const char *keys[] = {"ggAh", "e", "l", "l", "o"};
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        CHECK(type_keys(editor->output.fd, keys[i]) == 0);
-        CHECK(poll(&ready, 1, 150) == 0);
-    }
-    expect_server_message(&client, MSG_EDIT, 1, "basehello\n");
-    send_message(&client, MSG_SAVED, 2, "basehello\n");
+    // Allow several timer ticks, but less than the old 300 ms typing delay.
+    CHECK(type_keys(editor->output.fd, "ggAh") == 0);
+    CHECK(poll(&ready, 1, 250) == 1);
+    expect_server_message(&client, MSG_EDIT, 1, "baseh\n");
+    send_message(&client, MSG_SAVED, 2, "baseh\n");
+    CHECK(type_keys(editor->output.fd, "i") == 0);
+    CHECK(poll(&ready, 1, 250) == 1);
+    expect_server_message(&client, MSG_EDIT, 2, "basehi\n");
 
-    // An incoming insertion shifts the unsent text and the active cursor.
+    // More typing stays local until the server replies to the previous edit.
     CHECK(type_keys(editor->output.fd, "XY") == 0);
     CHECK(poll(&ready, 1, 150) == 0);
-    send_message(&client, MSG_STATE, 3, "Zbasehello\n");
+    send_message(&client, MSG_STATE, 3, "Zbaseh\n");
+    send_message(&client, MSG_RETRY, 3, "");
     struct message edit = read_server_message(&client);
-    check_message(&edit, MSG_EDIT, 3, "ZbasehelloXY\n");
-    CHECK(edit.start == 10);
+    check_message(&edit, MSG_EDIT, 3, "ZbasehiXY\n");
+    CHECK(edit.start == 6);
     free(edit.text);
-    send_message(&client, MSG_SAVED, 4, "ZbasehelloXY\n");
+    send_message(&client, MSG_SAVED, 4, "ZbasehiXY\n");
 
-    // :write must send immediately, even if the last key just arrived.
     CHECK(type_keys(editor->output.fd, "!\033:write\r") == 0);
     CHECK(poll(&ready, 1, 250) == 1);
-    expect_server_message(&client, MSG_EDIT, 4, "ZbasehelloXY!\n");
-    send_message(&client, MSG_SAVED, 5, "ZbasehelloXY!\n");
-    expect_sync_buffer(editor, "Connected\nunix\n1\nZbasehelloXY!");
-
-    // If both people delete the same word, the next word starts a fresh batch.
-    CHECK(type_keys(editor->output.fd, ":call setline(1, 'Zbase')\r") == 0);
-    CHECK(poll(&ready, 1, 150) == 0);
-    send_message_at(&client, MSG_STATE, 6, "Zbase\n", 5);
-    CHECK(poll(&ready, 1, 1000) == 0);
-    CHECK(type_keys(editor->output.fd, "Aagain") == 0);
-    CHECK(poll(&ready, 1, 150) == 0);
-    CHECK(poll(&ready, 1, 600) == 1);
-    expect_server_message(&client, MSG_EDIT, 6, "Zbaseagain\n");
-    send_message(&client, MSG_SAVED, 7, "Zbaseagain\n");
+    expect_server_message(&client, MSG_EDIT, 4, "ZbasehiXY!\n");
+    send_message(&client, MSG_SAVED, 5, "ZbasehiXY!\n");
+    expect_sync_buffer(editor, "Connected\nunix\n1\nZbasehiXY!");
     stop_fake_server(&client);
-    puts("PASS typing batches, peer adjustments, and immediate :write");
+    puts("PASS typing sends without a pause and keeps new keys during a retry");
 }
 
-static void test_continuous_typing(const char *vim, const char *launcher)
+static void test_same_deletion(const char *vim, const char *launcher)
 {
     struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
     struct pollfd ready = {.fd = client.fd, .events = POLLIN};
-    CHECK(type_keys(sync_editors[0].output.fd, "ggA") == 0);
-    int64_t start = current_time_ms();
-    // Keep typing faster than the pause interval until the server sees a batch.
-    while (poll(&ready, 1, 100) == 0) {
-        CHECK(current_time_ms() - start < 1800);
-        CHECK(type_keys(sync_editors[0].output.fd, "x") == 0);
-    }
-    struct message edit = read_server_message(&client);
-    CHECK(edit.type == MSG_EDIT && edit.revision == 1 && edit.start == 4);
-    CHECK(strncmp(edit.text, "basexxxxxx", 10) == 0);
-    send_message(&client, MSG_SAVED, 2, edit.text);
-    free(edit.text);
+
+    // The peer already deleted the same letters. There is nothing left to resend.
+    CHECK(type_keys(editor->output.fd, ":call setline(1, 'ba')\r") == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "ba\n");
+    send_message_at(&client, MSG_STATE, 2, "ba\n", 2);
+    send_message(&client, MSG_RETRY, 2, "");
+    CHECK(poll(&ready, 1, 250) == 0);
+    CHECK(type_keys(editor->output.fd, "Aagain") == 0);
+    expect_server_message(&client, MSG_EDIT, 2, "baagain\n");
+    send_message(&client, MSG_SAVED, 3, "baagain\n");
     stop_fake_server(&client);
-    puts("PASS continuous typing reaches the server without a pause");
+    puts("PASS a shared deletion is applied once and typing resumes");
 }
 
 static void map_insert_probe(struct sync_editor *editor)
@@ -1370,7 +1358,7 @@ static void test_pending_continuation(const char *vim, const char *launcher)
     expect_server_message(&client, MSG_EDIT, 1, "baseqeq\n");
     send_message(&client, MSG_SAVED, 2, "baseqeq\n");
 
-    // The second batch is on its way when two other updates arrive first.
+    // The second edit is on its way when two other updates arrive first.
     CHECK(type_keys(editor->output.fd, "eqe") == 0);
     expect_server_message(&client, MSG_EDIT, 2, "baseqeqeqe\n");
     send_message_at(&client, MSG_STATE, 3, "ébaseqeq\n", 0);
@@ -1389,7 +1377,7 @@ static void test_pending_continuation(const char *vim, const char *launcher)
     send_message_at(&client, MSG_STATE, 6, "ébaseqeqeqe!321\n", 12);
     expect_sync_probe(editor, "@", "ébaseqeqeqe!321\n14");
 
-    // Moving off the new character before the batch sends must not claim a new spot.
+    // Moving off the new character before the edit is sent must not claim a new spot.
     CHECK(type_keys(editor->output.fd, "Z\033[C") == 0);
     expect_sync_probe(editor, "@", "ébaseqeqeqe!Z321\n16");
     expect_server_message(&client, MSG_EDIT, 6, "ébaseqeqeqe!Z321\n");
@@ -1406,12 +1394,14 @@ static void test_escape_before_send(const char *vim, const char *launcher)
     struct sync_editor *editor = &sync_editors[0];
     CHECK(type_keys(editor->output.fd, "ggAqeq") == 0);
     expect_server_message(&client, MSG_EDIT, 1, "baseqeq\n");
-    send_message(&client, MSG_SAVED, 2, "baseqeq\n");
 
-    // Escape ends our cursor preference, but the last letters still belong to qeq.
+    // Hold the first reply so Escape happens before the next edit can be sent.
     CHECK(type_keys(editor->output.fd, "eqe\033") == 0);
     expect_sync_buffer(editor, "Connected\nunix\n1\nbaseqeqeqe");
+    send_message(&client, MSG_SAVED, 2, "baseqeq\n");
+    expect_server_message(&client, MSG_EDIT, 2, "baseqeqeqe\n");
     send_message_at(&client, MSG_STATE, 3, "baseqeq321\n", 7);
+    send_message(&client, MSG_RETRY, 3, "");
     expect_server_message(&client, MSG_EDIT, 3, "baseqeqeqe321\n");
     send_message(&client, MSG_SAVED, 4, "baseqeqeqe321\n");
 
@@ -1562,7 +1552,7 @@ static void test_disconnect_with_pending_edit(const char *vim, const char *launc
 
 static void resume_server_after_writes(int observer_fd)
 {
-    // Flush both batches while the editors still share the same revision.
+    // Send both edits while the editors still share the same revision.
     CHECK(type_keys(sync_editors[0].output.fd, ":write\r") == 0);
     CHECK(type_keys(sync_editors[1].output.fd, ":write\r") == 0);
     struct pollfd ready = {.fd = observer_fd, .events = POLLIN};
@@ -1642,7 +1632,7 @@ static void test_same_line_typing(const char *server, const char *vim, const cha
     map_insert_probe(a);
     map_insert_probe(b);
 
-    // Neither writer leaves Insert mode between batches.
+    // Neither writer leaves Insert mode between edits.
     CHECK(type_keys(a->output.fd, "ggAqeq") == 0);
     expect_server_message(&observer, MSG_STATE, 2, "---qeq\n");
     expect_sync_buffer(b, "Connected\nunix\n1\n---qeq");
@@ -1658,7 +1648,7 @@ static void test_same_line_typing(const char *server, const char *vim, const cha
     expect_sync_probe(b, "@", "---qeqeqe321321\n16");
     CHECK(file_equals(path, "---qeqeqe321321\n"));
     stop_two_vims(&observer);
-    puts("PASS continuous typing stays together across batches on one line");
+    puts("PASS continuous typing stays together across updates on one line");
 }
 
 static void test_shared_insertions(const char *server, const char *vim, const char *launcher)
@@ -1874,8 +1864,8 @@ int main(int argc, char **argv)
     remove_server_root();
 
     test_same_line_typing(argv[2], vim, launcher);
-    test_batched_typing(vim, launcher);
-    test_continuous_typing(vim, launcher);
+    test_live_typing(vim, launcher);
+    test_same_deletion(vim, launcher);
     test_disconnect_before_send(vim, launcher);
     test_shared_insertions(argv[2], vim, launcher);
     test_two_vims(argv[2], vim, launcher);

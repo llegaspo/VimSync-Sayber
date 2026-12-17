@@ -53,7 +53,7 @@ static const char *base_with_ending(const char *base, const char *text)
     return "\n";
 }
 
-// Each batch describes one changed range. Trim the matching tail.
+// Each edit describes one changed range. Trim the matching tail.
 static struct edit find_edit(const char *base, const char *text, size_t start)
 {
     size_t end = strlen(base);
@@ -69,7 +69,7 @@ static struct edit find_edit(const char *base, const char *text, size_t start)
     return (struct edit){start, end, text + start, new_end - start};
 }
 
-// The cursor may have moved elsewhere while this batch waited to be sent.
+// The cursor may have moved elsewhere before the edit was sent.
 size_t insertion_end(const char *base, const char *text, size_t start)
 {
     base = base_with_ending(base, text);
@@ -104,7 +104,7 @@ char *merge_edit(const char *base, const char *local, const char *peer,
     base = base_with_ending(base, peer);
     struct edit theirs = find_edit(base, peer, peer_start);
 
-    // Once the first batch is saved, keep typing on our side of the boundary.
+    // Once the first edit is saved, keep typing on our side of the boundary.
     bool at_typing_end = pos->typing_end != 0 && theirs.start == pos->typing_end &&
                          theirs.start == theirs.end;
     if (theirs.start < pos->typing_end) {

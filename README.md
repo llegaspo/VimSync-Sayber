@@ -227,16 +227,14 @@ says all of it has arrived.
 
 ## How synchronization works
 
-Vim shows your typing immediately. Every 75 ms the plugin checks the buffer
-and reads incoming updates. It groups your changes until you pause for about
-300 ms. If you keep typing, it sends a batch about once a second. For example,
-typing `hello` with 150 ms between keys sends the word in one update.
-`:w` skips the delay and waits for the server to confirm the save.
+Vim shows your typing immediately. Every 75 ms the plugin checks the buffer,
+reads incoming updates and sends any changes without waiting for a pause.
+It waits for the server's reply before sending the next edit. Keys typed
+between checks or while waiting for a reply can travel in the same update.
 
-Each batch sends the full text, the revision it started from and the byte
-where the change begins. Vim waits for the server's reply before sending
-another batch. The position distinguishes typing an `a` at the start
-of `aaa` from typing one at the end.
+Each update sends the full text, the revision it started from and the byte
+where the change begins. The position distinguishes typing an `a` at the
+start of `aaa` from typing one at the end.
 
 The server accepts edits in the order it receives them. It sends `SAVED` to
 the writer and the new text and edit position in `STATE` to everyone else.
@@ -251,15 +249,16 @@ earlier deletion to its left moves it back by the removed byte count. If the
 deletion covers the position, it moves to the start of the deleted text.
 Overlapping deletions remove the same text only once.
 
-When both people start typing at the same spot, the server decides which
-first batch goes first. Each Vim then keeps its cursor beside its own saved
-text while the user stays in Insert mode. For example, if A starts with
-`qeq` and B adds `321` there, A can keep typing before B's digits. If A's
-first batch arrived first, their next batches can produce `qeqeqe321321`.
-Escape ends that preference. Each batch still represents one changed range,
-so edits far apart in the same batch can look like a larger replacement.
+When both people start typing at the same spot, the server decides whose
+edit goes first. Each Vim then keeps its cursor beside its own saved text
+while the user stays in Insert mode. If A's `qeq` arrives first and B adds
+`321` there, A can keep typing before B's digits. They can end up with
+`qeqeqe321321`. Escape ends that preference. Each update represents one
+changed range, so edits far apart in one update can look like a larger
+replacement.
 
-`:w` waits up to 10 seconds for the server to acknowledge pending edits.
+`:w` runs a sync check immediately and waits up to 10 seconds for the
+server to acknowledge pending edits.
 Deleting every line with `ggdG` saves a zero-byte file. If a save times out or
 the connection fails, VimSync disconnects and tries to save pending text in a
 private `vimsync-draft-*` file. The buffer stays available for a local save.

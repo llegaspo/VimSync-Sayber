@@ -8,7 +8,7 @@
 struct edit_positions {
     size_t start;      // pending local edit in the last server version
     size_t cursor;     // insertion point in the displayed buffer
-    size_t typing_end; // end of the saved text our next batch continues, or zero
+    size_t typing_end; // end of the saved text our next edit continues, or zero
     bool typing;       // the cursor still belongs to that Insert session
 };
 
