@@ -51,3 +51,35 @@ The script and typing rate were the same as in the first three runs.
 The shared file kept 85 of 180 keys across these runs, compared with 93 of
 180 in the earlier runs. Checking whether every displaced key is recoverable
 requires reading the drafts and conflict copies.
+
+## Final verification
+
+On 2026-12-17, we tested `main` at
+`71a84cf9ce5d8b53add7386d2e9ef17ff8777899` after the team rehearsal.
+
+- GCC 16.2.1 (20260810) and GNU Make 4.4.1
+- Vim 9.2, patches 1–1453, built by Arch Linux
+- Vim's embedded Lua 5.5 (`lua5.5` package version 5.5.1)
+- tmux 3.8a
+
+After a full rebuild with `make -B all build/test-suite`, `make test` passed
+20 times in a row. All 20 runs produced the same 23 `PASS` lines, including
+the checks for CRLF, undo after a teammate's edit, and cursor movement when
+a teammate inserts a line above it.
+
+We ran `time ./tests/typing-race.sh` three times on the same build. Each Vim
+typed 30 keys at 10 keys per second on its own line.
+
+| Run | A kept | B kept | Total kept | Local drafts | Server conflict copies | Elapsed |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2/30 | 28/30 | 30/60 | 29 | 1 | 3.371 s |
+| 2 | 28/30 | 2/30 | 30/60 | 30 | 0 | 3.362 s |
+| 3 | 29/30 | 1/30 | 30/60 | 30 | 0 | 3.363 s |
+
+The shared file kept 90 of 180 keys across the three runs. The script
+counted recovery files without checking their contents.
+
+In a separate run, we used 60 distinct characters so we could check each
+one. A typed `A–Z` and `0–3`, and B typed `a–z` and `4–7`. The shared file
+kept all 30 of A's characters. We found all 30 of B's characters in the
+30 local drafts. The server created no conflict copies in that run.
