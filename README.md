@@ -256,6 +256,32 @@ The server keeps the latest accepted edit in the shared file. It stores
 displaced text from a stale edit in a conflict copy under `.vimsync-history/`.
 VimSync also saves a local draft before a peer update replaces unsent text.
 
+### Editing the shared buffer
+
+The C plugin uses `call_vim()` in [editor.c](src/editor.c) to call Vim
+functions through Lua. It reads and updates the shared buffer by number, so
+you can switch tabs without sending the contents of another buffer.
+
+**Cursor movement.** If your cursor is on `two` on line 2 and a teammate
+adds a line at the top, your cursor follows `two` to line 3. Press `A`,
+type `!`, then press Escape. The line now reads `two!`. VimSync skips
+matching lines at the start and end of the buffer so Vim can move the
+cursor when lines are inserted or deleted above it.
+
+**Undo.** Pressing `u` immediately after a teammate adds a line leaves that
+line in place. VimSync temporarily sets the shared buffer's `undolevels`
+to `-1` while applying the change, then restores the previous setting.
+**This clears your earlier undo history in that buffer.** You can undo
+your own edits since the update. In the example above, `u` removes the
+`!` and leaves your teammate's new line intact.
+
+**Line endings.** Vim's `getbufline()` returns lines without their endings.
+`editor_read_buffer()` uses `fileformat` to put back LF (`unix`) or CRLF
+(`dos`) and `endofline` to decide whether the last line gets a newline.
+If an update contains no line break, VimSync keeps the buffer's existing
+`fileformat`. A CRLF file that shrinks to just `a` still uses CRLF when
+you add the next line.
+
 ## Verification
 
 Run the team harness with GNU Make, a C11 compiler, and Vim with `+lua`.
@@ -269,4 +295,6 @@ server on IPv4 loopback to check client replies, saved files, and conflict
 copies. It also starts Vim through `build/vimsync` in a pseudo-terminal and
 checks the plugin status and typed text through a temporary probe file.
 Two Vim sessions check that live typing reaches the other editor before the
-writer leaves Insert mode and that shared edits preserve line endings.
+writer leaves Insert mode. They also check that CRLF survives a one-line
+update, that `u` preserves a teammate's edit, and that typing stays on the
+intended line when a teammate inserts a line above it.
