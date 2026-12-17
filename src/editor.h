@@ -32,6 +32,10 @@ long editor_line_count(lua_State *L, int buffer);
  */
 char *editor_read_buffer(lua_State *L, int buffer, char *error);
 
+// Use byte positions so Vim and the server count UTF-8 and line breaks alike.
+size_t editor_cursor(lua_State *L, int buffer, const char *text, bool after_typing);
+void editor_move_cursor(lua_State *L, const char *text, size_t position);
+
 // Replace all buffer lines with text. Raises a Lua error on failure.
 void editor_replace_buffer(lua_State *L, int buffer, const char *text);
 

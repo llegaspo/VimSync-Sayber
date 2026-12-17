@@ -204,6 +204,63 @@ long editor_line_count(lua_State *L, int buffer) {
   return count;
 }
 
+size_t editor_cursor(lua_State *L, int buffer, const char *text, bool after_typing) {
+  call_vim(L, "bufnr", "s", "%");
+  if (pop_number(L) != buffer) {
+    return SIZE_MAX; // Leave the cursor in another tab alone.
+  }
+  call_vim(L, "line", "s", ".");
+  long row = pop_number(L);
+  call_vim(L, "col", "s", ".");
+  long column = pop_number(L);
+
+  size_t position = 0;
+  while (row > 1 && text[position] != '\0') {
+    if (text[position] == '\n') {
+      row--;
+    }
+    position++;
+  }
+  while (column > 1 && text[position] != '\0' &&
+         text[position] != '\n' && text[position] != '\r') {
+    column--;
+    position++;
+  }
+
+  // After Escape, Vim rests on the last letter typed.
+  if (after_typing && text[position] != '\0' &&
+      text[position] != '\r' && text[position] != '\n') {
+    call_vim(L, "mode", "");
+    const char *mode = lua_tostring(L, -1);
+    if (mode != NULL && mode[0] == 'n') {
+      position++;
+      while (!text_boundary(text, position)) {
+        position++;
+      }
+    }
+    lua_pop(L, 1);
+  }
+  return position;
+}
+
+void editor_move_cursor(lua_State *L, const char *text, size_t position) {
+  if (position == SIZE_MAX) {
+    return;
+  }
+  int row = 1;
+  int column = 1;
+  for (size_t i = 0; i < position && text[i] != '\0'; i++) {
+    if (text[i] == '\n') {
+      row++;
+      column = 1;
+    } else {
+      column++;
+    }
+  }
+  call_vim(L, "cursor", "ii", row, column);
+  lua_pop(L, 1);
+}
+
 // Keep the buffer's line endings, apil ang final newline setting.
 char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   if (!editor_buffer_is_loaded(L, buffer)) {

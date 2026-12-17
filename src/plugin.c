@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "edit.h"
 #include "editor.h"
 #include "network.h"
 #include "protocol.h"
@@ -27,6 +28,9 @@ static struct sync_session {
     char *local_text;
     char *sent_text;
     char *server_text;
+    struct edit_positions positions;
+    size_t sent_end;
+    bool inserting;
     bool dirty;
 } session = {.fd = -1, .timer = -1};
 
@@ -57,6 +61,13 @@ static void stop_sync_timer(lua_State *L)
     }
 }
 
+static void locate_local_edit(lua_State *L, const char *base)
+{
+    bool typing = strlen(session.local_text) > strlen(base);
+    size_t cursor = editor_cursor(L, session.buffer, session.local_text, typing);
+    session.positions.start = edit_start(base, session.local_text, cursor);
+}
+
 static void refresh_local_text(lua_State *L)
 {
     if (session.buffer != 0) {
@@ -68,7 +79,8 @@ static void refresh_local_text(lua_State *L)
         }
         // Vim keeps a placeholder line when the buffer is emptied.
         if ((strcmp(text, "\n") == 0 || strcmp(text, "\r\n") == 0) &&
-            session.local_text != NULL && strcmp(text, session.local_text) != 0) {
+            session.local_text != NULL && strcmp(text, session.local_text) != 0 &&
+            editor_line_count(L, session.buffer) == 1) {
             text[0] = '\0';
         }
         if (session.local_text != NULL && strcmp(text, session.local_text) == 0) {
@@ -76,8 +88,13 @@ static void refresh_local_text(lua_State *L)
             return;
         }
 
+        if (!session.positions.typing && !session.dirty && session.sent_text == NULL) {
+            session.positions.typing_end = 0;
+        }
+        session.positions.typing = session.inserting;
         free(session.local_text);
         session.local_text = text;
+        locate_local_edit(L, session.server_text);
         const char *known = session.sent_text != NULL ? session.sent_text : session.server_text;
         session.dirty = strcmp(text, known) != 0;
     }
@@ -92,7 +109,8 @@ static void send_local_edit(lua_State *L)
             return;
         }
         size_t queued = session.conn.outgoing.length;
-        if (queue_message(&session.conn, MSG_EDIT, session.revision, sent) < 0) {
+        if (queue_message_at(&session.conn, MSG_EDIT, session.revision,
+                             sent, session.positions.start) < 0) {
             int queue_error = errno;
             session.conn.outgoing.length = queued;
             free(sent);
@@ -101,11 +119,30 @@ static void send_local_edit(lua_State *L)
         }
         session.sent_text = sent;
         session.dirty = false;
+        // More keys may arrive before SAVED, so remember this edit's end now.
+        session.sent_end = 0;
+        if (session.positions.typing) {
+            session.sent_end = insertion_end(session.server_text, sent, session.positions.start);
+        }
     }
 
     if (send_bytes(&session.conn, session.fd) < 0) {
         luaL_error(L, "Could not send the edit: %s", strerror(errno));
     }
+}
+
+static int on_insert_mode(lua_State *L)
+{
+    session.inserting = lua_toboolean(L, 1);
+    if (!session.inserting) {
+        // Remember the last keys even if Escape beats the timer.
+        refresh_local_text(L);
+        session.positions.typing = false;
+        if (!session.dirty) {
+            session.sent_end = 0;
+        }
+    }
+    return 0;
 }
 
 static void open_shared_buffer(lua_State *L)
@@ -125,48 +162,53 @@ static void open_shared_buffer(lua_State *L)
              "autocmd VimSyncWrites BufWriteCmd <buffer=%d> lua VimSync.save(%d)",
              session.buffer, session.buffer);
     vim_command(L, command);
+    snprintf(command, sizeof(command),
+             "autocmd VimSyncWrites InsertEnter <buffer=%d> lua VimSync.typing(true)",
+             session.buffer);
+    vim_command(L, command);
+    snprintf(command, sizeof(command),
+             "autocmd VimSyncWrites InsertLeave <buffer=%d> lua VimSync.typing(false)",
+             session.buffer);
+    vim_command(L, command);
 }
 
-static void mark_buffer_saved(lua_State *L)
+static void set_modified(lua_State *L, bool modified)
 {
     push_vim_function(L, "call");
     lua_pushliteral(L, "setbufvar");
     lua_pushinteger(L, session.buffer);
     lua_pushliteral(L, "&modified");
-    lua_pushinteger(L, 0);
+    lua_pushinteger(L, modified);
     lua_call(L, 4, 0);
 }
 
-static void show_server_text(lua_State *L, const char *text)
+static void apply_update(lua_State *L, const struct message *message)
 {
-    if (session.local_text == NULL || strcmp(session.local_text, text) != 0) {
-        editor_replace_buffer(L, session.buffer, text);
-        char *local = strdup(text);
-        if (local == NULL) {
+    if (session.buffer == 0) {
+        open_shared_buffer(L);
+        session.local_text = strdup(message->text);
+        if (session.local_text == NULL) {
             luaL_error(L, "Could not copy the server snapshot");
             return;
         }
-        free(session.local_text);
-        session.local_text = local;
-    } else {
-        mark_buffer_saved(L);
+        editor_replace_buffer(L, session.buffer, session.local_text);
+        return;
     }
-    session.dirty = false;
-}
 
-static void draft_replaced_text(lua_State *L, const char *text)
-{
-    if ((session.dirty || session.sent_text != NULL) &&
-        strcmp(session.local_text, text) != 0 &&
-        strcmp(session.local_text, session.server_text) != 0) {
-        char path[PATH_MAX];
-        if (save_draft(session.local_text, path) < 0) {
-            luaL_error(L, "Could not save a recovery draft: %s", strerror(errno));
-            return;
-        }
-        lua_getglobal(L, "print");
-        lua_pushfstring(L, "VimSync recovery draft: %s", path);
-        lua_call(L, 1, 0);
+    session.positions.cursor = editor_cursor(L, session.buffer, session.local_text, false);
+    char *merged = merge_edit(session.server_text, session.local_text, message->text,
+                              message->start, &session.positions);
+    if (merged == NULL) {
+        luaL_error(L, "Could not combine the edits within the text and size limits");
+        return;
+    }
+    free(session.local_text);
+    session.local_text = merged;
+    session.dirty = strcmp(merged, message->text) != 0;
+    editor_replace_buffer(L, session.buffer, merged);
+    editor_move_cursor(L, merged, session.positions.cursor);
+    if (session.dirty) {
+        set_modified(L, true);
     }
 }
 
@@ -174,6 +216,20 @@ static void handle_server_reply(lua_State *L, struct message *message)
 {
     if (message->type == MSG_FAILURE) {
         luaL_error(L, "%s", message->text);
+        return;
+    }
+    // Earlier STATE messages have already moved our typing into place.
+    if (message->type == MSG_RETRY) {
+        if (session.sent_text == NULL || message->revision != session.revision ||
+            message->length != 0) {
+            luaL_error(L, "Unexpected retry");
+            return;
+        }
+        free(session.sent_text);
+        session.sent_text = NULL;
+        session.dirty = strcmp(session.local_text, session.server_text) != 0;
+        free(message->text);
+        message->text = NULL;
         return;
     }
     if ((message->type != MSG_STATE && message->type != MSG_SAVED) ||
@@ -188,18 +244,18 @@ static void handle_server_reply(lua_State *L, struct message *message)
             luaL_error(L, "Save acknowledgement does not match the edit");
             return;
         }
-        if (!session.dirty) {
-            show_server_text(L, message->text);
-        }
         free(session.sent_text);
         session.sent_text = NULL;
-    } else {
-        if (session.buffer == 0) {
-            open_shared_buffer(L);
+        session.positions.typing_end = session.sent_end;
+        // The user may have typed more while the save was on its way.
+        session.dirty = strcmp(session.local_text, message->text) != 0;
+        if (session.dirty) {
+            locate_local_edit(L, message->text);
         } else {
-            draft_replaced_text(L, message->text);
+            set_modified(L, false);
         }
-        show_server_text(L, message->text);
+    } else {
+        apply_update(L, message);
     }
 
     session.revision = message->revision;
@@ -253,7 +309,7 @@ static void end_session(lua_State *L)
     session = (struct sync_session){.fd = -1, .timer = -1};
 
     if (buffer != 0) {
-        vim_command(L, "autocmd! VimSyncWrites BufWriteCmd");
+        vim_command(L, "autocmd! VimSyncWrites");
         if (editor_buffer_is_loaded(L, buffer)) {
             push_vim_function(L, "call");
             lua_pushliteral(L, "setbufvar");
@@ -464,7 +520,7 @@ static int vimsync_save(lua_State *L)
             return lua_error(L);
         }
         if (!session.dirty && session.sent_text == NULL) {
-            mark_buffer_saved(L);
+            set_modified(L, false);
             return 0;
         }
 
@@ -489,6 +545,8 @@ static int vimsync_save(lua_State *L)
 
 static int vimsync_disconnect(lua_State *L)
 {
+    // The user can disconnect before the timer sees the last few keys.
+    refresh_local_text(L);
     if (has_pending_text()) {
         char path[PATH_MAX];
         if (save_draft(session.local_text, path) < 0) {
@@ -509,6 +567,7 @@ int luaopen_vimsync(lua_State *L)
         {"connect", vimsync_connect},
         {"status", vimsync_status},
         {"save", vimsync_save},
+        {"typing", on_insert_mode},
         {"disconnect", vimsync_disconnect},
         {NULL, NULL}
     };

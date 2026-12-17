@@ -71,3 +71,13 @@ printf 'A kept %s/30\n' "$(tr -cd A < "$file" | wc -c)"
 printf 'B kept %s/30\n' "$(tr -cd B < "$file" | wc -c)"
 printf 'Draft files: %s\n' "$(find "$work" -name 'vimsync-draft-*' | wc -l)"
 printf 'Conflict copies: %s\n' "$(find "$work/share" -name 'conflict-*' | wc -l)"
+
+# Check placement too. A correct count alone could hide a key on the wrong line.
+{
+    printf 'first'
+    printf 'A%.0s' {1..30}
+    printf '\nsecond'
+    printf 'B%.0s' {1..30}
+    printf '\n'
+} > "$work/expected"
+diff -u "$work/expected" "$file"
