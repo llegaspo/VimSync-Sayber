@@ -129,17 +129,25 @@ The demo takes about five minutes. It uses the server laptop and two Vims,
 called A and B, started as in steps 3 to 5 above. A can run in a second
 terminal on the server laptop. Both Vims open the same `notes.txt` from step
 2, which starts with the lines `one`, `two` and `three`. Before the class,
-run the whole script once and create the file again afterwards, so the demo
-starts from the same three lines.
+run the whole script once, then create the file again and remove the old
+conflict copies, so the demo starts from the same three lines.
+
+```sh
+printf 'one\ntwo\nthree\n' > ~/course-share/notes.txt
+rm -rf ~/course-share/.vimsync-history
+```
 
 1. **Live updates.** In A, press `i` and type `Hello ` at the start of line 1.
    Do not press Escape yet. B shows `Hello one` while A is still in Insert
    mode. Press Escape in A.
-2. **Both directions.** In B, press `o` and type a new line, then press
-   Escape. The line appears in A.
+2. **Both directions.** In B, press `G` to go to the last line, press `o`
+   and type `four`, then press Escape. The line appears at the end of the
+   file in A. Without `G`, the new line goes below line 1 and the lines in
+   the next step move down.
 3. **One conflict on purpose.** In the server's terminal, press Ctrl-Z to
-   pause the server. Within the next ten seconds, add ` from A` to line 2 in
-   A and ` from B` to line 3 in B, and press Escape in both. Then type `fg`
+   pause the server. Within the next ten seconds, type `2GA from A` in A to
+   add ` from A` to the end of `two`, and `3GA from B` in B to add ` from B`
+   to the end of `three`, and press Escape in both. Then type `fg`
    and press Enter in the server's terminal. Both edits were based on the same
    revision, so the one the server reads second replaces the whole file, and
    the other change leaves the shared text. Keep the pause under ten seconds,
