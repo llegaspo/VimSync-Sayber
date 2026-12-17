@@ -244,11 +244,20 @@ If another Vim has already typed something, it keeps that input and moves it
 to the right place in the new text. If its old edit was already on the way,
 the server replies `RETRY`, and Vim sends the combined text at the new revision.
 
-[edit.c](src/edit.c) treats the difference between two snapshots as one
-changed range. At the same position, the first accepted insertion goes first.
-If two people both insert `X` into `ab|cd`, both see `abXXcd`. Overlapping
-deletions remove the old text once. Edits at separate positions in one batch
-can look like a single larger replacement.
+[edit.c](src/edit.c) adjusts the position of each pending insertion or
+deletion using the edits the server accepted first. An earlier insertion at
+or before that position moves it right by the inserted byte count. An
+earlier deletion to its left moves it back by the removed byte count. If the
+deletion covers the position, it moves to the start of the deleted text.
+Overlapping deletions remove the same text only once.
+
+When both people start typing at the same spot, the server decides which
+first batch goes first. Each Vim then keeps its cursor beside its own saved
+text while the user stays in Insert mode. For example, if A starts with
+`qeq` and B adds `321` there, A can keep typing before B's digits. If A's
+first batch arrived first, their next batches can produce `qeqeqe321321`.
+Escape ends that preference. Each batch still represents one changed range,
+so edits far apart in the same batch can look like a larger replacement.
 
 `:w` waits up to 10 seconds for the server to acknowledge pending edits.
 Deleting every line with `ggdG` saves a zero-byte file. If a save times out or
@@ -261,10 +270,10 @@ The C plugin uses `call_vim()` in [editor.c](src/editor.c) to call Vim
 functions through Lua. It reads and updates the shared buffer by number, so
 you can switch tabs without sending the contents of another buffer.
 
-**Cursor movement.** When someone inserts text before your cursor or at its
-position, it moves forward by the inserted text. Deleting text before the
-cursor moves it back. If the deletion includes the cursor, it moves to the
-start of the deletion. This also works across lines and in Insert mode.
+**Cursor movement.** Teammate edits move your cursor using the same byte
+positions, including across lines. If someone inserts text exactly at your
+cursor, it moves past that text unless you are continuing your own typing
+there. You can still move the cursor yourself.
 
 **Undo.** Pressing `u` immediately after a teammate adds a line leaves that
 line in place. VimSync temporarily sets the shared buffer's `undolevels`
