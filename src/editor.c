@@ -17,8 +17,9 @@ static void convert_table(lua_State *L, const char *kind) {
   lua_call(L, 1, 1);         // stack: the Vim List or Dict
 }
 
-// Split the text into lines. Leave out the "\n" or "\r\n" after each line.
-static void push_lines(lua_State *L, const char *text) {
+// Leave a Lua table of lines on the stack and return the number of lines.
+// Strip LF and CRLF so we can compare the text with Vim's buffer lines.
+static int push_lines(lua_State *L, const char *text) {
   lua_newtable(L);
   int count = 0;
   const char *line = text;
@@ -46,7 +47,7 @@ static void push_lines(lua_State *L, const char *text) {
       break; // a final newline does not add another buffer line
     }
   }
-  convert_table(L, "list");
+  return count;
 }
 
 // Push vim.call and the function name before adding arguments.
@@ -58,7 +59,7 @@ static void push_vim_call(lua_State *L, const char *function) {
 }
 
 /*
-  i = int, s = string, L = text split into a Vim List.
+  i = int, s = string, L = stack index of a Vim List.
   One letter per argument.
   Example: call_vim(L, "getbufvar", "is", buffer, "changedtick").
   The result stays on the stack. Remove it after use.
@@ -77,7 +78,7 @@ static void call_vim(lua_State *L, const char *function, const char *types,
     } else if (types[i] == 's') {
       lua_pushstring(L, va_arg(arguments, const char *));
     } else if (types[i] == 'L') {
-      push_lines(L, va_arg(arguments, const char *));
+      lua_pushvalue(L, va_arg(arguments, int));
     } else {
       va_end(arguments);
       luaL_error(L, "Unknown Vim argument type: %c", types[i]);
@@ -111,26 +112,6 @@ static long list_length(lua_State *L, int list) {
   lua_pushvalue(L, list);      // stack: list, vim.call, "len", list
   lua_call(L, 2, 1);           // stack: list, length
   return pop_number(L);
-}
-
-// Count the buffer lines that push_lines() makes from the text.
-static int count_lines(const char *text) {
-  int count = 1; // even an empty text makes one empty line
-  for (size_t i = 0; text[i] != '\0'; i++) {
-    // A final newline ends the last line. It does not start a new one.
-    if (text[i] == '\n' && text[i + 1] != '\0') {
-      count++;
-    }
-  }
-  return count;
-}
-
-// getbufline() gives an empty List when the line does not exist.
-static bool buffer_has_line(lua_State *L, int buffer, int line) {
-  call_vim(L, "getbufline", "ii", buffer, line); // stack: list
-  long count = list_length(L, lua_gettop(L));
-  lua_pop(L, 1);
-  return count > 0;
 }
 
 // Run an Ex command, like typing :command in Vim.
@@ -302,35 +283,88 @@ char *editor_read_buffer(lua_State *L, int buffer, char *error) {
   return text;
 }
 
+// The old lines are a Vim List. The new lines are still a Lua table.
+static bool same_line(lua_State *L, int old_lines, int old_number,
+                      int new_lines, int new_number) {
+  lua_pushinteger(L, old_number);
+  lua_gettable(L, old_lines);
+  lua_rawgeti(L, new_lines, new_number);
+  bool same = lua_rawequal(L, -2, -1);
+  lua_pop(L, 2);
+  return same;
+}
+
+// Make a Vim List from lines first through last and return its stack index.
+static int push_line_range(lua_State *L, int lines, int first, int last) {
+  lua_newtable(L);
+  for (int i = first; i <= last; i++) {
+    lua_rawgeti(L, lines, i);
+    lua_rawseti(L, -2, i - first + 1);
+  }
+  convert_table(L, "list");
+  return lua_gettop(L);
+}
+
 static int replace_lines_without_undo(lua_State *L) {
   int buffer = (int)luaL_checkinteger(L, 1);
   const char *text = luaL_checkstring(L, 2);
+
+  call_vim(L, "getbufline", "iis", buffer, 1, "$");
+  int old_lines = lua_gettop(L);
+  int old_last = (int)list_length(L, old_lines);
+  int new_last = push_lines(L, text);
+  int new_lines = lua_gettop(L);
+
+  // Skip matching lines at the top and bottom. The same line can have
+  // different numbers in the two lists when a teammate adds a line above it.
+  int first = 1;
+  while (first <= old_last && first <= new_last &&
+         same_line(L, old_lines, first, new_lines, first)) {
+    first++;
+  }
+  while (old_last >= first && new_last >= first &&
+         same_line(L, old_lines, old_last, new_lines, new_last)) {
+    old_last--;
+    new_last--;
+  }
 
   // This clears earlier undo history so u cannot undo a teammate's edit.
   call_vim(L, "setbufvar", "isi", buffer, "&undolevels", -1);
   lua_pop(L, 1);
 
-  // Send all new lines in one call so Vim applies them together.
-  call_vim(L, "setbufline", "iiL", buffer, 1, text);
-  if (pop_number(L) != 0) {
-    return luaL_error(L, "Could not replace the shared buffer");
+  // Replace only the lines that exist in both changed ranges.
+  int last_to_replace = old_last;
+  if (new_last < old_last) {
+    last_to_replace = new_last;
+  }
+  if (first <= last_to_replace) {
+    int lines = push_line_range(L, new_lines, first, last_to_replace);
+    call_vim(L, "setbufline", "iiL", buffer, first, lines);
+    if (pop_number(L) != 0) {
+      return luaL_error(L, "Could not replace the shared buffer");
+    }
+    lua_pop(L, 1); // lines
   }
 
-  /*
-    Delete ang sobra, the old lines below the new text.
-    deletebufline() fails when the first line is not there, so check first.
-   */
-  int line_count = count_lines(text);
-  if (buffer_has_line(L, buffer, line_count + 1)) {
-    call_vim(L, "deletebufline", "iis", buffer, line_count + 1, "$");
+  // Let Vim move cursors with the lines below an insertion or deletion.
+  if (new_last > old_last) {
+    int lines = push_line_range(L, new_lines, old_last + 1, new_last);
+    call_vim(L, "appendbufline", "iiL", buffer, old_last, lines);
+    if (pop_number(L) != 0) {
+      return luaL_error(L, "Could not insert the new lines");
+    }
+    lua_pop(L, 1); // lines
+  } else if (old_last > new_last) {
+    call_vim(L, "deletebufline", "iii", buffer, new_last + 1, old_last);
     if (pop_number(L) != 0) {
       return luaL_error(L, "Could not remove the old lines");
     }
   }
+  lua_pop(L, 2); // old_lines and new_lines
   return 0;
 }
 
-// Replace all the lines with text, and delete the old lines below it.
+// Apply the server text and restore the buffer's undo setting afterwards.
 void editor_replace_buffer(lua_State *L, int buffer, const char *text) {
   if (!editor_buffer_is_loaded(L, buffer)) {
     luaL_error(L, "Buffer is not loaded");
