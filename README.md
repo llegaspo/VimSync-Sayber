@@ -292,17 +292,32 @@ you add the next line.
 
 ## Verification
 
-Run the team harness with GNU Make, a C11 compiler, and Vim with `+lua`.
+From the project root, run the full suite with the dependencies listed
+under [Setting up a clean checkout](#setting-up-a-clean-checkout).
 
 ```sh
 make test
 ```
 
-The suite checks wire framing, addresses, and text validation. It starts a
-server on IPv4 loopback to check client replies, saved files, and conflict
-copies. It also starts Vim through `build/vimsync` in a pseudo-terminal and
-checks the plugin status and typed text through a temporary probe file.
-Two Vim sessions check that live typing reaches the other editor before the
-writer leaves Insert mode. They also check that CRLF survives a one-line
-update, that `u` preserves a teammate's edit, and that typing stays on the
-intended line when a teammate inserts a line above it.
+This builds the project and starts a TCP server on `127.0.0.1`. The suite
+checks wire framing, file validation, saves, and recovery after a disconnect.
+It launches two Vims through `./build/vimsync` in pseudo-terminals and checks
+that typing reaches the other editor before the writer leaves Insert mode.
+It also checks CRLF line endings, undo after a teammate's edit, and cursor
+movement when a teammate inserts a line above it.
+
+To measure simultaneous typing, install `tmux` and run this after `make test`.
+
+```sh
+time ./tests/typing-race.sh
+```
+
+Each Vim types 30 keys on a different line at 10 keys per second. The script
+reports how many of each Vim's keys remain in the shared file. It counts
+local drafts and server conflict copies without reading their contents.
+
+On `main` at `71a84cf`, the suite passed **20 times in a row**. The shared
+file kept **90 of 180 keys** across three timed runs. In a separate check
+with 60 distinct characters, we found 30 in the shared file and the other
+30 in local drafts. See the [full results](docs/verification.md#final-verification)
+for the versions and per-run counts.
