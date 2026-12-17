@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "document.h"
+#include "edit.h"
 #include "network.h"
 #include "protocol.h"
 
@@ -29,6 +30,63 @@
         exit(EXIT_FAILURE); \
     } \
 } while (0)
+
+static void test_edit_positions(void)
+{
+    // The cursor disambiguates an insertion in the middle of repeated letters.
+    CHECK(edit_start("aaaa", "aaaaa", 3) == 2);
+    CHECK(edit_start("a\r\nb", "a\r\n\r\nb", 3) == 1);
+    CHECK(edit_start("é", "è", 2) == 0);
+    CHECK(edit_start("aaaa", "aaa", 1) == 1);
+    CHECK(!text_boundary("é", 1));
+    CHECK(!text_boundary("a\r\n", 2));
+
+    const struct {
+        const char *mine;
+        size_t start;
+        const char *peer;
+        size_t peer_start;
+        const char *merged;
+        size_t cursor;
+        size_t moved;
+    } cases[] = {
+        {"aXbcd", 1, "abcYd", 3, "aXbcYd", 2, 2},
+        {"abcYd", 3, "aXbcd", 1, "aXbcYd", 4, 5},
+        {"abXcd", 2, "abYcd", 2, "abYXcd", 3, 4},
+        {"abcd", 4, "aé夹bcd", 1, "aé夹bcd", 2, 7},
+        {"abcd", 4, "cd", 0, "cd", 3, 1},
+        {"abcd", 4, "ad", 1, "ad", 2, 1},
+        {"abXcd", 2, "ad", 1, "aXd", 3, 2},
+        {"ad", 1, "abXcd", 2, "aXd", 1, 2},
+        {"ad", 1, "ab", 2, "a", 1, 1},
+        {"aXd", 1, "aY", 1, "aYX", 2, 3},
+        {"aXbcd", 1, "abYd", 2, "aXbYd", 4, 4},
+        {"abcd", 4, "aXbcd", 1, "aXbcd", SIZE_MAX, SIZE_MAX},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t cursor = cases[i].cursor;
+        size_t start = cases[i].start;
+        char *merged = merge_edit("abcd", cases[i].mine, &start, cases[i].peer,
+                                  cases[i].peer_start, &cursor);
+        CHECK(merged != NULL);
+        CHECK(strcmp(merged, cases[i].merged) == 0);
+        CHECK(cursor == cases[i].moved);
+        free(merged);
+    }
+    // Vim supplies one final newline even when two people start an empty file.
+    size_t cursor = 1;
+    size_t start = 0;
+    char *merged = merge_edit("", "X\n", &start, "X\n", 0, &cursor);
+    CHECK(merged != NULL && strcmp(merged, "XX\n") == 0);
+    CHECK(cursor == 2 && start == 1);
+    free(merged);
+    cursor = 0;
+    merged = merge_edit("", "", &start, "é\r\n", 0, &cursor);
+    CHECK(merged != NULL && strcmp(merged, "é\r\n") == 0);
+    CHECK(cursor == 2);
+    free(merged);
+    puts("PASS edits preserve both insertions and move the cursor by UTF-8 bytes");
+}
 
 static void test_addresses(void)
 {
@@ -81,13 +139,13 @@ static void expect_wire_message(struct connection *conn, enum message_type type,
 static void test_wire_framing(void)
 {
     const unsigned char edit[] = {
-        0x56, 0x53, 0x01, 0x02, 0, 0, 0, 3, 1, 2, 3, 4, 'a', 'b', 'c',
+        0x56, 0x53, 0x02, 0x02, 0, 0, 0, 3, 1, 2, 3, 4, 0, 0, 0, 1, 'a', 'b', 'c',
     };
     const unsigned char saved[] = {
-        0x56, 0x53, 0x01, 0x04, 0, 0, 0, 2, 0, 0, 0, 9, 'o', 'k',
+        0x56, 0x53, 0x02, 0x04, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 'o', 'k',
     };
     struct connection conn = {0};
-    CHECK(queue_message(&conn, MSG_EDIT, 0x01020304, "abc") == 0);
+    CHECK(queue_message_at(&conn, MSG_EDIT, 0x01020304, "abc", 1) == 0);
     CHECK(conn.outgoing.length == sizeof(edit));
     CHECK(memcmp(conn.outgoing.data, edit, sizeof(edit)) == 0);
 
@@ -99,7 +157,10 @@ static void test_wire_framing(void)
             CHECK(next_message(&conn, &incomplete) == 0);
         }
     }
-    expect_wire_message(&conn, MSG_EDIT, 0x01020304, "abc");
+    CHECK(next_message(&conn, &incomplete) == 1);
+    CHECK(incomplete.start == 1);
+    check_message(&incomplete, MSG_EDIT, 0x01020304, "abc");
+    free(incomplete.text);
     CHECK(conn.incoming.length == 0);
 
     // One TCP read can contain two frames.
@@ -109,9 +170,17 @@ static void test_wire_framing(void)
     expect_wire_message(&conn, MSG_SAVED, 9, "ok");
     CHECK(conn.incoming.length == 0);
 
+    // An edit cannot start past the end of its own text.
+    unsigned char bad_position[sizeof(edit)];
+    memcpy(bad_position, edit, sizeof(edit));
+    bad_position[15] = 4;
+    CHECK(queue_append(&conn.incoming, bad_position, sizeof(bad_position)) == 0);
+    CHECK(next_message(&conn, &incomplete) < 0);
+    connection_free(&conn);
+
     // Reject a claimed 256 KiB + 1 payload as soon as its header arrives.
     const unsigned char oversized[] = {
-        0x56, 0x53, 0x01, 0x02, 0, 4, 0, 1, 0, 0, 0, 0,
+        0x56, 0x53, 0x02, 0x02, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
     };
     CHECK(queue_append(&conn.incoming, oversized, sizeof(oversized)) == 0);
     CHECK(next_message(&conn, &incomplete) < 0);
@@ -846,15 +915,21 @@ struct test_client {
     struct connection conn;
 };
 
-static void send_message(struct test_client *client, enum message_type type,
-                         uint32_t revision, const char *text)
+static void send_message_at(struct test_client *client, enum message_type type,
+                            uint32_t revision, const char *text, uint32_t start)
 {
-    CHECK(queue_message(&client->conn, type, revision, text) == 0);
+    CHECK(queue_message_at(&client->conn, type, revision, text, start) == 0);
     int64_t deadline = current_time_ms() + TIMEOUT_MS;
     while (client->conn.outgoing.length > 0) {
         wait_for_fd(client->fd, POLLOUT, deadline);
         CHECK(send_bytes(&client->conn, client->fd) == 0);
     }
+}
+
+static void send_message(struct test_client *client, enum message_type type,
+                         uint32_t revision, const char *text)
+{
+    send_message_at(client, type, revision, text, 0);
 }
 
 static struct message read_server_message(struct test_client *client)
@@ -919,25 +994,33 @@ static void test_server(const char *program)
     CHECK(file_equals(path, "first edit\n"));
 
     send_message(&second, MSG_EDIT, 1, "stale edit\n");
-    expect_server_message(&second, MSG_SAVED, 3, "stale edit\n");
-    expect_server_message(&first, MSG_STATE, 3, "stale edit\n");
-    CHECK(file_equals(path, "stale edit\n"));
+    expect_server_message(&second, MSG_RETRY, 2, "");
+    CHECK(file_equals(path, "first edit\n"));
+
+    send_message_at(&second, MSG_EDIT, 2, "first edit!\n", 10);
+    expect_server_message(&second, MSG_SAVED, 3, "first edit!\n");
+    expect_server_message(&first, MSG_STATE, 3, "first edit!\n");
+    CHECK(file_equals(path, "first edit!\n"));
     char history[sizeof(server_root) + sizeof("/.vimsync-history/notes.txt")];
     snprintf(history, sizeof(history), "%s/.vimsync-history/notes.txt", server_root);
     char previous[sizeof(history) + sizeof("/previous")];
     snprintf(previous, sizeof(previous), "%s/previous", history);
     CHECK(file_equals(previous, "first edit\n"));
-    CHECK(count_conflicts(history, NULL) == 1);
-    CHECK(count_conflicts(history, "first edit\n") == 1);
+    CHECK(count_conflicts(history, NULL) == 0);
+
+    // The bytes before the reported start must match the saved revision.
+    send_message_at(&second, MSG_EDIT, 3, "wrong prefix", 5);
+    expect_server_message(&second, MSG_FAILURE, 0, "Invalid edit position");
+    CHECK(file_equals(path, "first edit!\n"));
     close_test_client(&first);
     close_test_client(&second);
     stop_server();
 
     start_server(program, port);
-    struct test_client reopened = open_shared_file(port, path, "stale edit\n");
+    struct test_client reopened = open_shared_file(port, path, "first edit!\n");
     close_test_client(&reopened);
     stop_server();
-    puts("PASS server replies, persisted edits, conflict copies, and restart");
+    puts("PASS stale edits retry, bad positions are refused, and saves survive restart");
 }
 
 static void test_full_server(const char *program)
@@ -1174,6 +1257,39 @@ static void stop_fake_server(struct test_client *client)
     server_root[0] = '\0';
 }
 
+static void test_typing_during_retry(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
+    // Probe from Insert mode so Escape cannot move the cursor for us.
+    const char keys[] = ":inoremap @ <Cmd>call writefile([getline('.'), string(col('.'))], "
+                        "$VS_TEST_PROBE, 'b')<CR>\rgg02liX";
+    CHECK(type_keys(editor->output.fd, keys) == 0);
+    expect_server_message(&client, MSG_EDIT, 1, "baXse\n");
+    CHECK(type_keys(editor->output.fd, "Y") == 0);
+    expect_sync_probe(editor, "@", "baXYse\n5");
+
+    send_message(&client, MSG_STATE, 2, "Zbase\n");
+    expect_sync_probe(editor, "@", "ZbaXYse\n6");
+    CHECK(type_keys(editor->output.fd, "!") == 0);
+    expect_sync_probe(editor, "@", "ZbaXY!se\n7");
+    send_message(&client, MSG_RETRY, 2, "");
+    struct message edit = read_server_message(&client);
+    check_message(&edit, MSG_EDIT, 2, "ZbaXY!se\n");
+    CHECK(edit.start == 3);
+    free(edit.text);
+
+    CHECK(type_keys(editor->output.fd, "?") == 0);
+    expect_sync_probe(editor, "@", "ZbaXY!?se\n8");
+    send_message(&client, MSG_SAVED, 3, "ZbaXY!se\n");
+    expect_server_message(&client, MSG_EDIT, 3, "ZbaXY!?se\n");
+    send_message(&client, MSG_SAVED, 4, "ZbaXY!?se\n");
+    CHECK(type_keys(editor->output.fd, "\033:write\r") == 0);
+    expect_sync_buffer(editor, "Connected\nunix\n1\nZbaXY!?se");
+    stop_fake_server(&client);
+    puts("PASS Insert mode keeps typing and cursor position across retry and save");
+}
+
 static void test_slow_write(const char *vim, const char *launcher)
 {
     struct test_client client = start_fake_server(vim, launcher);
@@ -1292,17 +1408,14 @@ static void test_simultaneous_edits(struct test_client *observer, const char *pa
 
     struct message earlier = read_server_message(observer);
     struct message later = read_server_message(observer);
-    bool first_won = strcmp(later.text, first) == 0;
-    check_message(&earlier, MSG_STATE, revision + 1, first_won ? second : first);
-    check_message(&later, MSG_STATE, revision + 2, first_won ? first : second);
-    CHECK(file_equals(path, later.text));
-    char history[sizeof(server_root) + sizeof("/.vimsync-history/sync.txt")];
-    snprintf(history, sizeof(history), "%s/.vimsync-history/sync.txt", server_root);
-    CHECK(count_conflicts(history, earlier.text) > 0 ||
-          has_recovery_draft(first_won ? 'b' : 'a', earlier.text));
+    bool a_first = strcmp(earlier.text, first) == 0;
+    check_message(&earlier, MSG_STATE, revision + 1, a_first ? first : second);
+    const char *both = a_first ? "writer awriter b\n" : "writer bwriter a\n";
+    check_message(&later, MSG_STATE, revision + 2, both);
+    CHECK(file_equals(path, both));
     free(earlier.text);
     free(later.text);
-    puts("PASS simultaneous edits remain recoverable");
+    puts("PASS simultaneous replacements keep both writers' input");
 }
 
 static struct test_client start_two_vims(const char *server, const char *vim,
@@ -1330,6 +1443,46 @@ static void stop_two_vims(struct test_client *observer)
     close_test_client(observer);
     stop_server();
     remove_server_root();
+}
+
+static void test_shared_insertions(const char *server, const char *vim, const char *launcher)
+{
+    char path[PATH_MAX];
+    struct test_client observer = start_two_vims(server, vim, launcher, path, "abcd\n");
+    struct sync_editor *a = &sync_editors[0];
+    struct sync_editor *b = &sync_editors[1];
+    expect_sync_buffer(a, "Connected\nunix\n1\nabcd");
+    expect_sync_buffer(b, "Connected\nunix\n1\nabcd");
+
+    // Both editors type the same letter at the same spot before either gets a reply.
+    CHECK(kill(server_pid, SIGSTOP) == 0);
+    int status;
+    CHECK(waitpid(server_pid, &status, WUNTRACED) == server_pid && WIFSTOPPED(status));
+    CHECK(type_keys(a->output.fd, "gg02liX\033") == 0);
+    CHECK(type_keys(b->output.fd, "gg02liX\033") == 0);
+    expect_sync_buffer(a, "Connected\nunix\n1\nabXcd");
+    expect_sync_buffer(b, "Connected\nunix\n1\nabXcd");
+    struct pollfd ready = {.fd = observer.fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 250) == 0);
+    CHECK(kill(server_pid, SIGCONT) == 0);
+    expect_server_message(&observer, MSG_STATE, 2, "abXcd\n");
+    expect_server_message(&observer, MSG_STATE, 3, "abXXcd\n");
+    expect_sync_buffer(a, "Connected\nunix\n1\nabXXcd");
+    expect_sync_buffer(b, "Connected\nunix\n1\nabXXcd");
+    CHECK(file_equals(path, "abXXcd\n"));
+
+    // The cursor on the second X should stay there when a multibyte letter arrives.
+    CHECK(type_keys(b->output.fd, "gg03l") == 0);
+    const char column[] = ":call writefile([string(col('.'))], $VS_TEST_PROBE, 'b')\r";
+    expect_sync_probe(b, column, "4");
+    CHECK(type_keys(a->output.fd, "gg0i\xc3\xa9\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 4, "\xc3\xa9" "abXXcd\n");
+    expect_sync_probe(b, column, "6");
+    CHECK(type_keys(b->output.fd, "i!\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 5, "\xc3\xa9" "abX!Xcd\n");
+    CHECK(file_equals(path, "\xc3\xa9" "abX!Xcd\n"));
+    stop_two_vims(&observer);
+    puts("PASS identical concurrent inserts and cursor movement within a UTF-8 line");
 }
 
 static void test_two_vims(const char *server, const char *vim, const char *launcher)
@@ -1489,6 +1642,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    test_edit_positions();
     test_addresses();
     test_text_validation();
     test_wire_framing();
@@ -1504,8 +1658,10 @@ int main(int argc, char **argv)
     test_client_drop_logs(argv[2]);
     remove_server_root();
 
+    test_shared_insertions(argv[2], vim, launcher);
     test_two_vims(argv[2], vim, launcher);
     test_empty_write(vim, launcher);
+    test_typing_during_retry(vim, launcher);
     test_slow_write(vim, launcher);
     test_write_timeout(vim, launcher);
     test_disconnect_with_pending_edit(vim, launcher);

@@ -80,10 +80,11 @@ static void reject_client(struct client *client, const char *reason)
     client->closing = true;
 }
 
-static void send_snapshot(struct client *client, enum message_type type)
+static void send_snapshot(struct client *client, enum message_type type, uint32_t start)
 {
     struct document *doc = client->doc;
-    if (queue_message(&client->conn, type, doc->revision, doc->text) < 0) {
+    const char *text = type == MSG_RETRY ? "" : doc->text;
+    if (queue_message_at(&client->conn, type, doc->revision, text, start) < 0) {
         if (errno == ENOBUFS) {
             log_drop(client->fd, "Too slow to read");
         } else {
@@ -133,7 +134,7 @@ static void handle_open(struct server *server, struct client *client, struct mes
     }
     client->doc = doc;
     doc->users++;
-    send_snapshot(client, MSG_STATE);
+    send_snapshot(client, MSG_STATE, 0);
 }
 
 static void handle_message(struct server *server, struct client *client, struct message *message)
@@ -149,6 +150,15 @@ static void handle_message(struct server *server, struct client *client, struct 
         reject_client(client, "Invalid edit, revision or text");
         return;
     }
+    // TCP delivers every missed STATE before this retry, in revision order.
+    if (message->revision < doc->revision) {
+        send_snapshot(client, MSG_RETRY, 0);
+        return;
+    }
+    if (!valid_edit_start(doc->text, message->text, message->start)) {
+        reject_client(client, "Invalid edit position");
+        return;
+    }
     char error[ERROR_SIZE];
     int result = document_apply_edit(doc, message->text, message->revision, error);
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -159,9 +169,9 @@ static void handle_message(struct server *server, struct client *client, struct 
         if (result < 0) {
             reject_client(other, error);
         } else if (other == client) {
-            send_snapshot(other, MSG_SAVED);
+            send_snapshot(other, MSG_SAVED, 0);
         } else if (result > 0) {
-            send_snapshot(other, MSG_STATE);
+            send_snapshot(other, MSG_STATE, message->start);
         }
     }
 }

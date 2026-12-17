@@ -19,7 +19,7 @@ WIRE_HEADERS = src/network.h src/protocol.h
 WIRE_OBJECTS = $(WIRE_SOURCES:%.c=$(BUILD)/%.o)
 SERVER_SOURCES = src/server_main.c src/server.c src/document.c $(WIRE_SOURCES)
 SERVER_HEADERS = src/server.h src/document.h $(WIRE_HEADERS)
-PLUGIN_SOURCES = src/plugin.c src/editor.c $(WIRE_SOURCES)
+PLUGIN_SOURCES = src/plugin.c src/editor.c src/edit.c $(WIRE_SOURCES)
 PLUGIN = $(BUILD)/vim/$(VIM_LUA_VERSION)/vimsync.so
 
 .PHONY: all check-lua test
@@ -44,6 +44,7 @@ $(BUILD)/%.o: %.c
 	$(COMPILE) -c "$<" -o "$@"
 
 $(BUILD)/src/document.o $(BUILD)/tests/test.o: src/document.h $(WIRE_HEADERS)
+$(BUILD)/src/edit.o $(BUILD)/tests/test.o: src/edit.h src/protocol.h
 
 $(BUILD)/vimsync: src/launcher.c $(WIRE_SOURCES) $(WIRE_HEADERS)
 	@mkdir -p "$(@D)"
@@ -53,7 +54,7 @@ $(BUILD)/vimsync-server: $(SERVER_SOURCES) $(SERVER_HEADERS)
 	@mkdir -p "$(@D)"
 	$(COMPILE) $(LDFLAGS) -o "$@" $(SERVER_SOURCES) $(LDLIBS)
 
-$(PLUGIN): $(PLUGIN_SOURCES) src/editor.h $(WIRE_HEADERS) | check-lua
+$(PLUGIN): $(PLUGIN_SOURCES) src/editor.h src/edit.h $(WIRE_HEADERS) | check-lua
 	@mkdir -p "$(@D)"
 	$(COMPILE) -fPIC -shared $(LUA_CFLAGS) $(LDFLAGS) -o "$@" $(PLUGIN_SOURCES) $(LUA_LIBS) $(LDLIBS)
 
@@ -62,5 +63,5 @@ test: all $(BUILD)/test-suite
 
 $(WIRE_OBJECTS): $(WIRE_HEADERS)
 
-$(BUILD)/test-suite: $(BUILD)/tests/test.o $(BUILD)/src/document.o $(WIRE_OBJECTS)
+$(BUILD)/test-suite: $(BUILD)/tests/test.o $(BUILD)/src/edit.o $(BUILD)/src/document.o $(WIRE_OBJECTS)
 	$(CC) $(LDFLAGS) -o "$@" $^ -lutil $(LDLIBS)

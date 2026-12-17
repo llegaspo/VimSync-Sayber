@@ -68,6 +68,12 @@ static uint32_t read_u32(const unsigned char *where)
 // Add one message to the outgoing queue. Returns 0, or -1 on error.
 int queue_message(struct connection *conn, enum message_type type, uint32_t revision, const char *text)
 {
+    return queue_message_at(conn, type, revision, text, 0);
+}
+
+int queue_message_at(struct connection *conn, enum message_type type, uint32_t revision,
+                     const char *text, uint32_t start)
+{
     size_t text_length = strlen(text);
 
     if (text_length > MAX_TEXT_SIZE ||
@@ -83,6 +89,7 @@ int queue_message(struct connection *conn, enum message_type type, uint32_t revi
     header[3] = (unsigned char)type;
     write_u32(header + 4, (uint32_t)text_length);
     write_u32(header + 8, revision);
+    write_u32(header + 12, start);
 
     if (queue_append(&conn->outgoing, header, HEADER_SIZE) < 0) {
         return -1;
@@ -142,13 +149,14 @@ int next_message(struct connection *conn, struct message *msg)
     int type = header[3];
     uint32_t text_length = read_u32(header + 4);
     uint32_t revision = read_u32(header + 8);
+    uint32_t start = read_u32(header + 12);
 
     // Check the header before trusting its length.
     bool bad_start = header[0] != 'V' || header[1] != 'S' || header[2] != PROTOCOL_VERSION;
-    bool bad_type = type < MSG_OPEN || type > MSG_FAILURE;
+    bool bad_type = type < MSG_OPEN || type > MSG_RETRY;
     bool too_long = text_length > MAX_TEXT_SIZE ||
                     (type == MSG_OPEN && text_length > MAX_PATH_LENGTH);
-    if (bad_start || bad_type || too_long) {
+    if (bad_start || bad_type || too_long || start > text_length) {
         errno = EPROTO;
         return -1;
     }
@@ -173,6 +181,7 @@ int next_message(struct connection *conn, struct message *msg)
 
     msg->type = (enum message_type)type;
     msg->revision = revision;
+    msg->start = start;
     msg->text = text;
     msg->length = text_length;
 
@@ -181,6 +190,25 @@ int next_message(struct connection *conn, struct message *msg)
 }
 
 // Text checking
+
+bool text_boundary(const char *text, size_t offset)
+{
+    unsigned char byte = (unsigned char)text[offset];
+    if ((byte & 0xc0) == 0x80) {
+        return false;
+    }
+    return offset == 0 || text[offset - 1] != '\r' || byte != '\n';
+}
+
+// Everything before the edit must still match on both sides.
+bool valid_edit_start(const char *before, const char *after, size_t start)
+{
+    if (start > strlen(before) || start > strlen(after)) {
+        return false;
+    }
+    return memcmp(before, after, start) == 0 &&
+           text_boundary(before, start) && text_boundary(after, start);
+}
 
 // Valid text: UTF-8, no '\0', not too big, and only "\n" or only "\r\n".
 bool is_valid_text(const char *text, size_t length)
