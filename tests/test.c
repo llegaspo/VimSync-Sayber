@@ -1446,6 +1446,35 @@ static void test_undo_after_peer_edit(const char *server, const char *vim,
     puts("PASS undo kept the other editor's line and removed only local typing");
 }
 
+static void test_cursor_after_line_added_above(const char *server, const char *vim,
+                                               const char *launcher)
+{
+    char path[PATH_MAX];
+    const char original[] = "one\ntwo\nthree\n";
+    struct test_client observer = start_two_vims(server, vim, launcher, path, original);
+    struct sync_editor *first = &sync_editors[0];
+    struct sync_editor *second = &sync_editors[1];
+    expect_sync_buffer(first, "Connected\nunix\n1\none\ntwo\nthree");
+    expect_sync_buffer(second, "Connected\nunix\n1\none\ntwo\nthree");
+
+    // Wait until the second cursor is on "two" before adding a line above it.
+    CHECK(type_keys(second->output.fd, "2G") == 0);
+    const char current_line[] = ":call writefile([getline('.')], $VS_TEST_PROBE, 'b')\r";
+    expect_sync_probe(second, current_line, "two");
+
+    CHECK(type_keys(first->output.fd, "ggOzero\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 2, "zero\none\ntwo\nthree\n");
+    expect_sync_buffer(second, "Connected\nunix\n1\nzero\none\ntwo\nthree");
+
+    // Append to the current line. The cursor should have followed "two" to line 3.
+    CHECK(type_keys(second->output.fd, "A!\033") == 0);
+    expect_server_message(&observer, MSG_STATE, 3, "zero\none\ntwo!\nthree\n");
+    CHECK(file_equals(path, "zero\none\ntwo!\nthree\n"));
+
+    stop_two_vims(&observer);
+    puts("PASS the cursor stayed on its line when a teammate added a line above");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) {
@@ -1482,6 +1511,7 @@ int main(int argc, char **argv)
     test_disconnect_with_pending_edit(vim, launcher);
     test_crlf_after_one_line_update(argv[2], vim, launcher);
     test_undo_after_peer_edit(argv[2], vim, launcher);
+    test_cursor_after_line_added_above(argv[2], vim, launcher);
 
     char home[] = "/tmp/vimsync-test-XXXXXX";
     if (mkdtemp(home) == NULL) {
