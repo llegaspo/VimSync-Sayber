@@ -1257,6 +1257,72 @@ static void stop_fake_server(struct test_client *client)
     server_root[0] = '\0';
 }
 
+static void test_batched_typing(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+
+    // Each key is more than one Vim timer tick apart, but the word is one edit.
+    const char *keys[] = {"ggAh", "e", "l", "l", "o"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        CHECK(type_keys(editor->output.fd, keys[i]) == 0);
+        CHECK(poll(&ready, 1, 150) == 0);
+    }
+    expect_server_message(&client, MSG_EDIT, 1, "basehello\n");
+    send_message(&client, MSG_SAVED, 2, "basehello\n");
+
+    // An incoming insertion shifts the unsent text and the active cursor.
+    CHECK(type_keys(editor->output.fd, "XY") == 0);
+    CHECK(poll(&ready, 1, 150) == 0);
+    send_message(&client, MSG_STATE, 3, "Zbasehello\n");
+    struct message edit = read_server_message(&client);
+    check_message(&edit, MSG_EDIT, 3, "ZbasehelloXY\n");
+    CHECK(edit.start == 10);
+    free(edit.text);
+    send_message(&client, MSG_SAVED, 4, "ZbasehelloXY\n");
+
+    // :write must send immediately, even if the last key just arrived.
+    CHECK(type_keys(editor->output.fd, "!\033:write\r") == 0);
+    CHECK(poll(&ready, 1, 250) == 1);
+    expect_server_message(&client, MSG_EDIT, 4, "ZbasehelloXY!\n");
+    send_message(&client, MSG_SAVED, 5, "ZbasehelloXY!\n");
+    expect_sync_buffer(editor, "Connected\nunix\n1\nZbasehelloXY!");
+
+    // If both people delete the same word, the next word starts a fresh batch.
+    CHECK(type_keys(editor->output.fd, ":call setline(1, 'Zbase')\r") == 0);
+    CHECK(poll(&ready, 1, 150) == 0);
+    send_message_at(&client, MSG_STATE, 6, "Zbase\n", 5);
+    CHECK(poll(&ready, 1, 1000) == 0);
+    CHECK(type_keys(editor->output.fd, "Aagain") == 0);
+    CHECK(poll(&ready, 1, 150) == 0);
+    CHECK(poll(&ready, 1, 600) == 1);
+    expect_server_message(&client, MSG_EDIT, 6, "Zbaseagain\n");
+    send_message(&client, MSG_SAVED, 7, "Zbaseagain\n");
+    stop_fake_server(&client);
+    puts("PASS typing batches, peer adjustments, and immediate :write");
+}
+
+static void test_continuous_typing(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct pollfd ready = {.fd = client.fd, .events = POLLIN};
+    CHECK(type_keys(sync_editors[0].output.fd, "ggA") == 0);
+    int64_t start = current_time_ms();
+    // Keep typing faster than the pause interval until the server sees a batch.
+    while (poll(&ready, 1, 100) == 0) {
+        CHECK(current_time_ms() - start < 1800);
+        CHECK(type_keys(sync_editors[0].output.fd, "x") == 0);
+    }
+    struct message edit = read_server_message(&client);
+    CHECK(edit.type == MSG_EDIT && edit.revision == 1 && edit.start == 4);
+    CHECK(strncmp(edit.text, "basexxxxxx", 10) == 0);
+    send_message(&client, MSG_SAVED, 2, edit.text);
+    free(edit.text);
+    stop_fake_server(&client);
+    puts("PASS continuous typing reaches the server without a pause");
+}
+
 static void test_typing_during_retry(const char *vim, const char *launcher)
 {
     struct test_client client = start_fake_server(vim, launcher);
@@ -1365,6 +1431,17 @@ static void test_empty_write(const char *vim, const char *launcher)
     puts("PASS deleting all lines saves zero bytes and typing keeps the final newline");
 }
 
+static void test_disconnect_before_send(const char *vim, const char *launcher)
+{
+    struct test_client client = start_fake_server(vim, launcher);
+    struct sync_editor *editor = &sync_editors[0];
+    CHECK(type_keys(editor->output.fd, ":call setline(1, 'unsent') | VimSyncDisconnect\r") == 0);
+    expect_sync_buffer(editor, "Disconnected\nunix\n1\nunsent");
+    CHECK(has_recovery_draft('a', "unsent\n"));
+    stop_fake_server(&client);
+    puts("PASS disconnect keeps typing from before the first timer tick");
+}
+
 static void test_disconnect_with_pending_edit(const char *vim, const char *launcher)
 {
     struct test_client client = start_fake_server(vim, launcher);
@@ -1380,6 +1457,16 @@ static void test_disconnect_with_pending_edit(const char *vim, const char *launc
     CHECK(has_recovery_draft('a', "pending edit\n"));
     stop_fake_server(&client);
     puts("PASS disconnect keeps an edit that has not been acknowledged");
+}
+
+static void resume_server_after_writes(int observer_fd)
+{
+    // Flush both batches while the editors still share the same revision.
+    CHECK(type_keys(sync_editors[0].output.fd, ":write\r") == 0);
+    CHECK(type_keys(sync_editors[1].output.fd, ":write\r") == 0);
+    struct pollfd ready = {.fd = observer_fd, .events = POLLIN};
+    CHECK(poll(&ready, 1, 250) == 0);
+    CHECK(kill(server_pid, SIGCONT) == 0);
 }
 
 static void test_simultaneous_edits(struct test_client *observer, const char *path,
@@ -1402,9 +1489,7 @@ static void test_simultaneous_edits(struct test_client *observer, const char *pa
                     ":call setline(1, 'writer b')\r") == 0);
     expect_sync_buffer(&sync_editors[0], "Connected\nunix\n1\nwriter a");
     expect_sync_buffer(&sync_editors[1], "Connected\nunix\n1\nwriter b");
-    struct pollfd ready = {.fd = observer->fd, .events = POLLIN};
-    CHECK(poll(&ready, 1, 300) == 0);
-    CHECK(kill(server_pid, SIGCONT) == 0);
+    resume_server_after_writes(observer->fd);
 
     struct message earlier = read_server_message(observer);
     struct message later = read_server_message(observer);
@@ -1462,9 +1547,7 @@ static void test_shared_insertions(const char *server, const char *vim, const ch
     CHECK(type_keys(b->output.fd, "gg02liX\033") == 0);
     expect_sync_buffer(a, "Connected\nunix\n1\nabXcd");
     expect_sync_buffer(b, "Connected\nunix\n1\nabXcd");
-    struct pollfd ready = {.fd = observer.fd, .events = POLLIN};
-    CHECK(poll(&ready, 1, 250) == 0);
-    CHECK(kill(server_pid, SIGCONT) == 0);
+    resume_server_after_writes(observer.fd);
     expect_server_message(&observer, MSG_STATE, 2, "abXcd\n");
     expect_server_message(&observer, MSG_STATE, 3, "abXXcd\n");
     expect_sync_buffer(a, "Connected\nunix\n1\nabXXcd");
@@ -1658,6 +1741,9 @@ int main(int argc, char **argv)
     test_client_drop_logs(argv[2]);
     remove_server_root();
 
+    test_batched_typing(vim, launcher);
+    test_continuous_typing(vim, launcher);
+    test_disconnect_before_send(vim, launcher);
     test_shared_insertions(argv[2], vim, launcher);
     test_two_vims(argv[2], vim, launcher);
     test_empty_write(vim, launcher);

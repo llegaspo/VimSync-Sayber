@@ -227,9 +227,15 @@ says all of it has arrived.
 
 ## How synchronization works
 
-VimSync checks the shared buffer every 75 ms. Each Vim sends one edit at a
-time with the full text, the revision it started from and the byte where
-the change begins. This position distinguishes typing an `a` at the start
+Vim shows your typing immediately. Every 75 ms the plugin checks the buffer
+and reads incoming updates. It groups your changes until you pause for about
+300 ms. If you keep typing, it sends a batch about once a second. For example,
+typing `hello` with 150 ms between keys sends the word in one update.
+`:w` skips the delay and waits for the server to confirm the save.
+
+Each batch sends the full text, the revision it started from and the byte
+where the change begins. Vim waits for the server's reply before sending
+another batch. The position distinguishes typing an `a` at the start
 of `aaa` from typing one at the end.
 
 The server accepts edits in the order it receives them. It sends `SAVED` to
@@ -241,7 +247,7 @@ the server replies `RETRY`, and Vim sends the combined text at the new revision.
 [edit.c](src/edit.c) treats the difference between two snapshots as one
 changed range. At the same position, the first accepted insertion goes first.
 If two people both insert `X` into `ab|cd`, both see `abXXcd`. Overlapping
-deletions remove the old text once. Several separate changes between checks
+deletions remove the old text once. Edits at separate positions in one batch
 can look like a single larger replacement.
 
 `:w` waits up to 10 seconds for the server to acknowledge pending edits.
@@ -286,8 +292,9 @@ This builds the project and starts a TCP server on `127.0.0.1`. The suite
 checks wire framing, file validation, saves, and recovery after a disconnect.
 It launches two Vims through `./build/vimsync` in pseudo-terminals and checks
 that typing reaches the other editor before the writer leaves Insert mode.
-It also checks simultaneous typing, retries while typing, CRLF line endings,
-undo and cursor movement within and across lines.
+It also checks typing in bursts, continuous typing, immediate saves, retries,
+simultaneous edits, CRLF line endings, undo and cursor movement within and
+across lines.
 
 To measure simultaneous typing, install `tmux` and run this after `make test`.
 

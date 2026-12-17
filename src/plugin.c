@@ -15,6 +15,8 @@
 
 #define OPEN_TIMEOUT_MS 5000
 #define SYNC_INTERVAL_MS 75
+#define TYPING_PAUSE_MS 300
+#define MAX_BATCH_MS 1000
 #define SAVE_TIMEOUT_MS 10000
 
 static struct sync_session {
@@ -29,6 +31,8 @@ static struct sync_session {
     char *sent_text;
     char *server_text;
     size_t local_start;
+    int64_t first_change_ms;
+    int64_t last_change_ms;
     bool dirty;
 } session = {.fd = -1, .timer = -1};
 
@@ -89,14 +93,26 @@ static void refresh_local_text(lua_State *L)
         free(session.local_text);
         session.local_text = text;
         locate_local_edit(L, session.server_text);
+        // Only local typing restarts the pause. Peer updates can arrive at any time.
+        session.last_change_ms = current_time_ms();
+        if (!session.dirty) {
+            session.first_change_ms = session.last_change_ms;
+        }
         const char *known = session.sent_text != NULL ? session.sent_text : session.server_text;
         session.dirty = strcmp(text, known) != 0;
     }
 }
 
-static void send_local_edit(lua_State *L)
+static bool batch_ready(void)
 {
-    if (session.dirty && session.sent_text == NULL) {
+    int64_t now = current_time_ms();
+    return now - session.last_change_ms >= TYPING_PAUSE_MS ||
+           now - session.first_change_ms >= MAX_BATCH_MS;
+}
+
+static void send_local_edit(lua_State *L, bool saving)
+{
+    if (session.dirty && session.sent_text == NULL && (saving || batch_ready())) {
         char *sent = strdup(session.local_text);
         if (sent == NULL) {
             luaL_error(L, "Could not copy the edit");
@@ -247,9 +263,10 @@ static void receive_server_replies(lua_State *L)
 
 static int sync_once(lua_State *L)
 {
+    bool saving = lua_toboolean(L, 1);
     refresh_local_text(L);
     receive_server_replies(L);
-    send_local_edit(L);
+    send_local_edit(L, saving);
     return 0;
 }
 
@@ -305,10 +322,11 @@ static void disconnect_after_error(lua_State *L)
     }
 }
 
-static int run_sync_step(lua_State *L)
+static int run_sync_step(lua_State *L, bool saving)
 {
     lua_pushcfunction(L, sync_once);
-    if (lua_pcall(L, 0, 0, 0) != 0) {
+    lua_pushboolean(L, saving);
+    if (lua_pcall(L, 1, 0, 0) != 0) {
         disconnect_after_error(L);
         return -1;
     }
@@ -317,7 +335,7 @@ static int run_sync_step(lua_State *L)
 
 static int on_sync_timer(lua_State *L)
 {
-    if (session.fd >= 0 && run_sync_step(L) < 0) {
+    if (session.fd >= 0 && run_sync_step(L, false) < 0) {
         return lua_error(L);
     }
     return 0;
@@ -482,7 +500,7 @@ static int vimsync_save(lua_State *L)
 
     int64_t deadline = current_time_ms() + SAVE_TIMEOUT_MS;
     for (;;) {
-        if (run_sync_step(L) < 0) {
+        if (run_sync_step(L, true) < 0) {
             return lua_error(L);
         }
         if (!session.dirty && session.sent_text == NULL) {
@@ -511,6 +529,8 @@ static int vimsync_save(lua_State *L)
 
 static int vimsync_disconnect(lua_State *L)
 {
+    // The user can disconnect before the timer sees the last few keys.
+    refresh_local_text(L);
     if (has_pending_text()) {
         char path[PATH_MAX];
         if (save_draft(session.local_text, path) < 0) {
